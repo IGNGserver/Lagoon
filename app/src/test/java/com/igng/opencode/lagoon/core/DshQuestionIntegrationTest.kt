@@ -206,8 +206,15 @@ class DshQuestionIntegrationTest {
     }
 
     fun controlUpdate(sessionId: String, seq: Long, changes: JSONObject) {
+      val entries = JSONArray()
+      for (key in changes.keys()) entries.put(JSONObject().put("key", key).put("val", changes.get(key)))
       requireNotNull(controlStream).send(JSONObject().put("type", "projection")
-        .put("sessionId", sessionId).put("seq", seq).put("changes", changes))
+        .put("sessionId", sessionId).put("seq", seq).put("changes", entries))
+    }
+
+    fun legacyControlUpdate(sessionId: String, seq: Long, key: String, value: JSONObject) {
+      requireNotNull(controlStream).send(JSONObject().put("type", "projection")
+        .put("sessionId", sessionId).put("seq", seq).put("key", key).put("value", value))
     }
 
     fun disconnectControlCarrier() {
@@ -480,7 +487,7 @@ class DshQuestionIntegrationTest {
   @Test fun controlRecoversQuestionsAmongHundredsOfIdleSessionsAndRejectsLateColdRead() = runBlocking {
     val f = Fixture(this)
     try {
-      f.project("session-a", values(continued = true))
+      f.project("session-a", values(continued = true, queuedMain = true))
       f.baseline("session-a", 50, values(continued = true))
       f.listSessions("session-a", "cold-selected", *(1..300).map { "history-$it" }.toTypedArray())
       f.start()
@@ -507,7 +514,7 @@ class DshQuestionIntegrationTest {
       f.controlUpdate("session-a", 51, values())
       f.event { it.type == "form.cancelled" && it.properties.optString("sessionID") == "session-a" }
       f.projectionRelease.countDown()
-      oldRead.await()
+      assertTrue(oldRead.await().inbox.isEmpty())
       assertTrue(f.client.recoverQuestions(emptySet()).questions.isEmpty())
       assertEquals(1, f.opens.count { it.endpoint == "session/control" })
       assertEquals(2, f.calls.count { it.endpoint == "session/projections" })
@@ -518,6 +525,48 @@ class DshQuestionIntegrationTest {
       assertEquals(forms.single().id, restored.id)
       assertEquals(2, f.opens.count { it.endpoint == "session/control" })
       assertEquals(2, f.calls.count { it.endpoint == "session/projections" })
+    } finally { f.close() }
+  }
+
+  @Test fun legacySingleKeyControlAndUntaggedReadsShareTheHostWatermark() = runBlocking {
+    val f = Fixture(this)
+    try {
+      f.baseline("legacy", 10, values(continued = true))
+      f.start()
+      assertEquals("legacy", f.client.recoverQuestions(setOf("legacy")).questions.single().sessionId)
+      val settled = values().getJSONObject("userQuestions")
+      f.legacyControlUpdate("legacy", 11, "userQuestions", settled)
+      f.event { it.type == "form.cancelled" && it.properties.optString("sessionID") == "legacy" }
+      f.returnProjection(JSONObject().put("asOfSeq", 10).put("values", values(continued = true)))
+      f.client.composerContext("legacy")
+      assertTrue(f.client.recoverQuestions(setOf("legacy")).questions.isEmpty())
+      f.returnProjection(JSONObject().put("asOfSeq", 12).put("values", values(continued = true)))
+      f.client.composerContext("legacy")
+      assertEquals("legacy", f.client.recoverQuestions(setOf("legacy")).questions.single().sessionId)
+    } finally { f.close() }
+  }
+
+  @Test fun migrationHintsAloneCannotOfferAContinuedAnswer() = runBlocking {
+    val f = Fixture(this)
+    try {
+      f.start()
+      f.returnProjection(JSONObject().put("kind", "migration-required").put("values", values(continued = true)))
+      val recovered = f.client.recoverQuestions(setOf("cold"))
+      assertTrue(recovered.verifiedSessionIds.isEmpty())
+      assertTrue(recovered.questions.isEmpty())
+      assertTrue(f.calls.none { it.endpoint == "userQuestions/answer" })
+    } finally { f.close() }
+  }
+
+  @Test fun oneMalformedColdReadPreservesRecoveryFromOtherSessions() = runBlocking {
+    val f = Fixture(this)
+    try {
+      f.project("cold-ok", values(continued = true))
+      f.start()
+      f.returnProjection(JSONObject().put("kind", "sequenced").put("asOfSeq", 1))
+      val recovered = f.client.recoverQuestions(linkedSetOf("cold-bad", "cold-ok"))
+      assertEquals(setOf("cold-ok"), recovered.verifiedSessionIds)
+      assertEquals("cold-ok", recovered.questions.single().sessionId)
     } finally { f.close() }
   }
 

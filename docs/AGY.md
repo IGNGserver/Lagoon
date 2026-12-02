@@ -5,7 +5,7 @@ Lagoon 通过 **SSH 设备**接入开发机上的 Antigravity CLI 原生 ACP 接
 ## 准备与添加
 
 1. 在开发机的目标用户环境中安装支持 `agy acp` 的 Antigravity CLI，并在该用户的终端运行 `agy acp --login` 完成登录。Lagoon 不接收 Google 密码或登录令牌。
-2. 在 Lagoon 中添加 SSH 设备并核对主机指纹，在设备详情页点击「刷新发现」，再添加 **Antigravity**。只读发现只检查 `agy` 命令存在及 `agy acp --help` 支持 ACP，实际登录态与会话可用性以连接后结果为准。开发机需要 POSIX shell、SFTP 和 Python 3，`agy` 必须在登录 shell 的 PATH 中。AGY 1.5 的会话列表只返回第一个工作目录，Lagoon 会只读查询该用户 AGY 目录数据库以识别其他工作区；数据库或 Python 不可用时不会声称按目录筛选的列表完整。
+2. 在 Lagoon 中添加 SSH 设备并核对主机指纹，在设备详情页点击「刷新发现」，再添加 **Antigravity**。只读发现只检查 `agy` 命令存在及 `agy acp --help` 支持 ACP，实际登录态与会话可用性以连接后结果为准。开发机需要 POSIX shell 和 SFTP，`agy` 必须在登录 shell 的 PATH 中。支持多工作区的 ACP 版本直接报告主目录和附加目录，打开已有会话时沿用这组目录。仅旧版 AGY 的多工作区补查需要 Python 3 和该用户的 AGY 目录数据库。
 3. 在 Antigravity 连接内添加开发机上已存在的绝对工作目录，再打开已有会话或创建新会话。项目目录由 SSH SFTP 验证，不会自动创建远端目录。
 
 ## 能力与边界

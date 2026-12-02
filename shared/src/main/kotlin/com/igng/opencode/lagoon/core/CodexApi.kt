@@ -38,10 +38,17 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
   // Changes to a thread's observed state invalidate older in-flight history snapshots.
   // Access these counters only while holding stateGate.
   private val stateRevisions = mutableMapOf<String, Long>()
+  private var stateSequence = 0L
   private fun bumpStateRevision(id: String) {
-    stateRevisions[id] = (stateRevisions[id] ?: 0L) + 1L
+    stateRevisions[id] = ++stateSequence
   }
   private val completedTurns = LinkedHashSet<String>()
+  // Called under stateGate for both a live completion and an exact terminal history record.
+  private fun rememberCompleted(id: String, turn: String): Boolean {
+    val added = completedTurns.add(turnKey(id, turn))
+    while (completedTurns.size > 512) completedTurns.remove(completedTurns.first())
+    return added
+  }
   private val startedTurns = LinkedHashSet<String>()
   private fun turnKey(sessionId: String, turnId: String) = "$sessionId\u0000$turnId"
   private val requests = ConcurrentHashMap<String, PendingRequest>()
@@ -179,14 +186,16 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
       else -> throw ApiException(400, "Codex 线程游标无效")
     }
     val boundedSize = size.coerceIn(1, 100)
+    val readStarted = synchronized(stateGate) { stateSequence }
     val result = listThreads(directory, serverCursor, boundedSize, archived)
-    val items = objects(result, "data").map { thread(it).copy(archived = archived) }.toMutableList()
+    val items = objects(result, "data").map { thread(it, readStarted).copy(archived = archived) }.toMutableList()
     val nextServer = nextCursor(result)
     var next = if (nextServer != null) "${if (archived) "archived" else "active"}:$nextServer"
       else if (!archived) "archived:" else null
     if (!archived && nextServer == null && items.size < boundedSize) {
+      val archiveReadStarted = synchronized(stateGate) { stateSequence }
       val archivedResult = listThreads(directory, null, boundedSize - items.size, true)
-      items += objects(archivedResult, "data").map { thread(it).copy(archived = true) }
+      items += objects(archivedResult, "data").map { thread(it, archiveReadStarted).copy(archived = true) }
       next = nextCursor(archivedResult)?.let { "archived:$it" }
     }
     items.forEach { sessions[it.id] = it }
@@ -194,17 +203,20 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
   }
   override suspend fun session(id: String): Session {
     ensureCollector()
+    val readStarted = synchronized(stateGate) { stateSequence }
     val value = rpc("thread/read", JSONObject().put("threadId", id).put("includeTurns", false)).optJSONObject("thread")
       ?: throw ApiException(502, "Codex 未返回线程")
-    return thread(value).also { sessions[it.id] = it }
+    if (value.str("id") != id) throw ApiException(502, "Codex 返回了错误的线程")
+    return thread(value, readStarted).also { sessions[it.id] = it }
   }
-  private fun thread(raw: JSONObject): Session {
+  private fun thread(raw: JSONObject, readStarted: Long = Long.MAX_VALUE): Session {
     val id = raw.str("id"); if (id.isBlank()) throw ApiException(502, "Codex 线程缺少 ID")
     val cwd = raw.str("cwd")
     val updated = codexTime(raw.optLong("updatedAt"))
     val created = codexTime(raw.optLong("createdAt"))
     val status = raw.optJSONObject("status")?.str("type").orEmpty()
     synchronized(stateGate) {
+      if ((stateRevisions[id] ?: 0L) > readStarted) return@synchronized
       if (status in setOf("active", "idle", "notLoaded")) bumpStateRevision(id)
       if (status == "active") {
         busy.add(id)
@@ -302,6 +314,7 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
   }
   override suspend fun messagesPage(id: String, cursor: String?, size: Int): ApiPage<Message> {
     ensureCollector()
+    val revision = synchronized(stateGate) { stateRevisions[id] }
     val params = JSONObject().put("threadId", id).put("limit", size.coerceIn(1, 100))
       .put("sortDirection", "desc").put("itemsView", "full")
     cursor?.let { params.put("cursor", it) }
@@ -310,10 +323,7 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
       val data = objects(response, "data")
       val turns = JSONArray()
       data.asReversed().forEach(turns::put)
-      if (cursor == null) {
-        val live = data.firstOrNull { it.str("status") == "inProgress" }?.str("id").orEmpty()
-        if (live.isNotBlank()) { active[id] = live; busy.add(id) }
-      }
+      if (cursor == null) observeHistoryHead(id, revision, data.firstOrNull())
       return ApiPage(nativeTurns(id, turns), nextCursor(response))
     } catch (error: ApiException) {
       if (cursor != null || error.status !in setOf(404, 501, -32601) && error.code !in setOf("METHOD_NOT_FOUND", "METHOD_NOT_ALLOWED")) throw error
@@ -322,11 +332,21 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
     val thread = value.optJSONObject("thread") ?: throw ApiException(502, "Codex 历史响应缺少线程")
     if (thread.str("id") != id) throw ApiException(502, "Codex 返回了错误的线程")
     val turns = thread.optJSONArray("turns") ?: throw ApiException(502, "Codex 历史响应缺少轮次")
-    val live = turns.objects().lastOrNull { it.str("status") == "inProgress" }?.str("id").orEmpty()
-    if (live.isNotBlank()) { active[id] = live; busy.add(id) }
-    else if (id !in eventBusy) { active.remove(id); busy.remove(id) }
+    observeHistoryHead(id, revision, turns.objects().lastOrNull())
     return ApiPage(nativeTurns(id, turns))
   }
+  private fun observeHistoryHead(id: String, revision: Long?, latest: JSONObject?, settledPrevious: String? = null) {
+    synchronized(stateGate) {
+      if (stateRevisions[id] != revision) return
+      val turn = latest?.str("id")?.takeIf(String::isNotBlank) ?: return
+      if (latest.str("status") == "inProgress" && turnKey(id, turn) !in completedTurns &&
+        (id !in eventBusy || active[id] == null || active[id] == turn || active[id] == settledPrevious)) {
+        if (active.put(id, turn) != turn) bumpStateRevision(id)
+        busy.add(id)
+      }
+    }
+  }
+
   override suspend fun inbox(id: String) = emptyList<Message>()
   override suspend fun activeSessions(): Set<String> = busy.toSet()
   override suspend fun readActivity(tracked: Map<String, TaskState>): ActivityRead {
@@ -336,15 +356,24 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
       val turn = task.turnId ?: continue
       val revision = synchronized(stateGate) { stateRevisions[id] }
       val history = try {
-        rpc("thread/turns/list", JSONObject().put("threadId", id).put("limit", 1)
+        rpc("thread/turns/list", JSONObject().put("threadId", id).put("limit", 20)
           .put("sortDirection", "desc").put("itemsView", "notLoaded"))
       } catch (error: ApiException) {
         if (error.status == -32601 || error.code == "METHOD_NOT_FOUND") break
         if (error.status == 404) continue
         throw error
       }
-      val latest = objects(history, "data").firstOrNull()?.takeIf { it.str("id") == turn } ?: continue
-      val outcome = when (latest.str("status")) {
+      val recent = objects(history, "data")
+      val latest = recent.firstOrNull()
+      // A newer running turn owns the activity row. A different terminal turn cannot settle
+      // our tracked turn, but its own matching record may still be on this metadata-only page.
+      val matched = recent.firstOrNull { it.str("id") == turn }
+      if (latest?.str("status") == "inProgress") {
+        val previous = turn.takeIf { matched?.str("status") in setOf("completed", "failed", "interrupted") }
+        observeHistoryHead(id, revision, latest, previous)
+        continue
+      }
+      val outcome = when (matched?.str("status")) {
         "completed" -> "succeeded"
         "failed" -> "failed"
         "interrupted" -> "interrupted"
@@ -352,6 +381,8 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
       }
       synchronized(stateGate) {
         if (stateRevisions[id] == revision && (active[id] == null || active[id] == turn)) {
+          rememberCompleted(id, turn)
+          bumpStateRevision(id)
           active.remove(id, turn)
           busy.remove(id)
           eventBusy.remove(id)
@@ -992,9 +1023,8 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
       "turn/completed" -> {
         if (sessionId.isBlank() || turnId.isBlank()) return emptyList()
         val applies = synchronized(stateGate) {
-          if (!completedTurns.add(turnKey(sessionId, turnId))) return@synchronized false
+          if (!rememberCompleted(sessionId, turnId)) return@synchronized false
           bumpStateRevision(sessionId)
-          while (completedTurns.size > 512) completedTurns.remove(completedTurns.first())
           val current = active[sessionId]
           if (current == turnId) {
             active.remove(sessionId); busy.remove(sessionId); eventBusy.remove(sessionId); true

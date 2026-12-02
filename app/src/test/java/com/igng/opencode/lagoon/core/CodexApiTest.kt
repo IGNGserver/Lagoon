@@ -126,6 +126,74 @@ class CodexApiTest {
     api.close()
   }
 
+  @Test fun activityRecoveryFindsTheTrackedTurnBehindALaterCompletedTurn() = runBlocking {
+    val transport = Fake().apply {
+      response = { _, _ -> JSONObject("""{"data":[{"id":"other","status":"completed"},{"id":"tracked","status":"failed"}]}""") }
+    }
+    val api = CodexApi(transport)
+    try {
+      val tracked = mapOf(session.id to TaskState(session.id, TaskPhase.THINKING, turnId = "tracked"))
+      assertEquals(SettledTurn("tracked", "failed"), api.readActivity(tracked).settled[session.id])
+      transport.response = { _, _ -> JSONObject("""{"data":[{"id":"next","status":"inProgress"}]}""") }
+      val active = api.readActivity(tracked)
+      assertEquals("next", active.turns[session.id])
+      assertTrue(active.settled.isEmpty())
+    } finally { api.close() }
+  }
+
+  @Test fun catalogAndHistoryCannotReviveATurnSettledByRecovery() = runBlocking {
+    val transport = Fake()
+    val api = CodexApi(transport)
+    try {
+      val reading = CompletableDeferred<Unit>()
+      val release = CompletableDeferred<Unit>()
+      transport.response = { method, _ -> when (method) {
+        "thread/read" -> {
+          reading.complete(Unit)
+          release.await()
+          JSONObject("""{"thread":{"id":"thread-1","cwd":"/repo","status":{"type":"active"}}}""")
+        }
+        else -> JSONObject("""{"data":[{"id":"tracked","status":"completed"}]}""")
+      } }
+      val catalog = async { api.session(session.id) }
+      reading.await()
+      val tracked = mapOf(session.id to TaskState(session.id, TaskPhase.THINKING, turnId = "tracked"))
+      assertEquals(SettledTurn("tracked", "succeeded"), api.readActivity(tracked).settled[session.id])
+      release.complete(Unit)
+      catalog.await()
+      assertFalse(session.id in api.activeSessions())
+      transport.response = { _, _ -> JSONObject("""{"data":[{"id":"tracked","status":"inProgress","items":[]}]}""") }
+      api.messagesPage(session.id)
+      assertFalse(session.id in api.activeSessions())
+    } finally { api.close() }
+  }
+
+  @Test fun delayedHistoryCannotResurrectACompletedTurn() = runBlocking {
+    val transport = Fake()
+    val api = CodexApi(transport)
+    try {
+      val readStarted = CompletableDeferred<Unit>()
+      val release = CompletableDeferred<Unit>()
+      transport.response = { _, _ ->
+        readStarted.complete(Unit)
+        release.await()
+        JSONObject("""{"data":[{"id":"old","status":"inProgress","items":[]}]}""")
+      }
+      val page = async { api.messagesPage(session.id) }
+      readStarted.await()
+      transport.response = { _, _ -> JSONObject().put("requiresOpenaiAuth", false) }
+      val finished = async(start = CoroutineStart.UNDISPATCHED) {
+        withTimeout(3000) { api.events().first { it.type == "session.execution.succeeded" } }
+      }
+      transport.frames.emit(JSONObject("""{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"old","status":"completed"}}}"""))
+      finished.await()
+      release.complete(Unit)
+      page.await()
+      assertFalse(session.id in api.activeSessions())
+      assertEquals(StopResult.NOT_INTERRUPTED, api.abort(session))
+    } finally { api.close() }
+  }
+
   @Test fun switchingAwayKeepsTheRunningSubscriptionUntilItsMatchingTurnCompletes() = runBlocking {
     val transport = Fake()
     val api = CodexApi(transport)

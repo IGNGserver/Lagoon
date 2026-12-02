@@ -14,12 +14,8 @@ internal class QueuedPromptReplacement private constructor(
 ) {
   @Volatile var phase = QueueCancelPhase.PREPARED
 
-  fun matchesReceipt(item: JSONObject): Boolean = item.opt("sessionID") == sessionId && item.opt("id") == body.opt("id") &&
-    item.opt("type") == "user" && item.opt("delivery") in listOf(Delivery.QUEUE.wire, Delivery.STEER.wire) &&
-    item.optJSONObject("time")?.opt("created") is Number && item.optJSONObject("payload")?.opt("text") == body.opt("text")
-
-  fun matchesInbox(item: JSONObject): Boolean =
-    matchesReceipt(item) && matchesContent(item.getJSONObject("payload"))
+  fun matchesInbox(item: JSONObject): Boolean = item.isPromptAdmission(sessionId, body.getString("id")) &&
+    item.obj("payload").opt("text") == body.opt("text") && matchesContent(item.getJSONObject("payload"))
 
   fun matchesHistory(item: JSONObject): Boolean =
     item.opt("id") == body.opt("id") && item.opt("type") == "user" && item.opt("text") == body.opt("text") && matchesContent(item)
@@ -36,7 +32,10 @@ internal class QueuedPromptReplacement private constructor(
         val matched = when (field) {
           "files" -> {
             val uri = resolvedPromptDataUri(item, verifyBase64 = true) ?: return false
-            sameJson(expected.opt(index), item.select("source", "name", "description", "mention").put("uri", uri))
+            val input = expected.getJSONObject(index)
+            val actualFile = item.select("source", "name", "description", "mention").put("uri", uri)
+            if (!input.has("source") && actualFile.obj("source").str("type") == "inline") actualFile.remove("source")
+            sameJson(input, actualFile)
           }
           "skills" -> sameJson(expected.opt(index), item.select("id", "mention"))
           else -> sameJson(expected.opt(index), item)
@@ -48,7 +47,8 @@ internal class QueuedPromptReplacement private constructor(
   }
 
   companion object {
-    fun prepare(sessionId: String, itemId: String, original: JSONObject, action: QueueAction.Edit): QueuedPromptReplacement {
+    fun prepare(sessionId: String, itemId: String, original: JSONObject, action: QueueAction.Edit,
+      promptFileSource: Boolean): QueuedPromptReplacement {
       try {
         require(original.opt("sessionID") == sessionId && original.opt("id") == itemId)
         require(original.opt("type") == "user" && original.opt("delivery") == Delivery.QUEUE.wire)
@@ -80,7 +80,11 @@ internal class QueuedPromptReplacement private constructor(
             else -> error("source")
           }
           val uri = resolvedPromptDataUri(file, verifyBase64 = true) ?: error("attachment")
-          val input = JSONObject().put("uri", uri).put("source", source)
+          val input = JSONObject().put("uri", uri)
+          if (promptFileSource) input.put("source", source)
+          else if (source.opt("type") != "inline") {
+            throw ApiException(422, "当前服务未声明可保留原文件来源，原消息仍在队列中")
+          }
           file.copyStringIfPresent("name", input)
           file.copyStringIfPresent("description", input)
           file.copyMention(input, displayText ?: originalText, action.text)

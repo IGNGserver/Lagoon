@@ -280,6 +280,25 @@ class AgyApiTest {
       assertEquals(2, api.rootSessionsPage().items.size)
     } finally { api.close() }
   }
+  @Test fun loadingFromASecondaryRootRestoresTheReportedCwdAndOrderedAdditionalRoots() = runBlocking {
+    val transport = Fake().apply {
+      initialization!!.getJSONObject("agentCapabilities").getJSONObject("sessionCapabilities")
+        .put("additionalDirectories", JSONObject())
+      listed.getJSONObject(0).put("additionalDirectories", JSONArray().put("/second%20root").put("/third"))
+    }
+    val api = AgyApi(transport)
+    try {
+      val chosen = api.rootSessionsPage("/third").items.single()
+      assertFalse(transport.paramsByMethod.single().second.has("cwd"))
+      assertEquals("/third", chosen.directory)
+      api.messageRecords(chosen)
+      val load = transport.paramsByMethod.single { it.first == "session/load" }.second
+      assertEquals("/repo", load.getString("cwd"))
+      assertEquals(listOf("/second%20root", "/third"), load.getJSONArray("additionalDirectories").strings())
+      assertEquals(0, transport.supplementCalls)
+    } finally { api.close() }
+  }
+
   @Test fun unavailableWorkspaceMetadataKeepsKnownDirectoriesAndReportsPartialCatalog() = runBlocking {
     val transport = Fake().apply {
       lookupComplete = false

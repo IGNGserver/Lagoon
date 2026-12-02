@@ -1354,8 +1354,8 @@ class ControllerRegressionTest {
     MockWebServer().use { a -> MockWebServer().use { b ->
       a.dispatcher=object:Dispatcher(){override fun dispatch(r:RecordedRequest):MockResponse = when {
         r.path!!.startsWith("/api/info") -> MockResponse().setBody("""{"version":"2.0.22"}""")
-        r.path!!.startsWith("/api/session/sa/prompt") -> MockResponse().setBody("{}").setBodyDelay(350,TimeUnit.MILLISECONDS)
-        r.path!!.contains("/prompt") -> MockResponse().setBody("{}")
+        r.path!!.startsWith("/api/session/sa/prompt") -> r.promptAdmission().setBodyDelay(350,TimeUnit.MILLISECONDS)
+        r.path!!.contains("/prompt") -> r.promptAdmission()
         else -> MockResponse().setBody("""{"data":[]}""")
       }}
       val aa=api(a);aa.health();a.takeRequest()
@@ -1768,7 +1768,7 @@ class ControllerRegressionTest {
           "/api/info" -> MockResponse().setBody("""{"version":"2.0.22"}""")
           "/api/session" -> MockResponse().setBody("""{"data":[{"id":"s","projectID":"p","location":{"directory":"/repo"},"time":{"created":1,"updated":1}}],"cursor":{}}""")
           "/api/session/active" -> MockResponse().setBody("""{"data":{}}""")
-          "/api/session/s/prompt" -> { prompts += request.body.readUtf8(); MockResponse().setResponseCode(204) }
+          "/api/session/s/prompt" -> { prompts += request.body.clone().readUtf8(); request.promptAdmission() }
           else -> MockResponse().setBody("""{"data":[]}""")
         }
       } }
@@ -1905,7 +1905,7 @@ class ControllerRegressionTest {
           "/api/info" -> MockResponse().setBody("""{"version":"2.0.22"}""")
           "/api/session" -> MockResponse().setBody("""{"data":{"id":"created","location":{"directory":"/repo"},"title":"","time":{}}}""")
           "/api/session/created/agent" -> MockResponse().setResponseCode(204)
-          "/api/session/created/prompt" -> MockResponse().setResponseCode(204)
+          "/api/session/created/prompt" -> request.promptAdmission()
           else -> MockResponse().setBody("""{"data":[]}""")
         }
       }
@@ -1991,7 +1991,7 @@ class ControllerRegressionTest {
         override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl!!.encodedPath) {
           "/api/info" -> MockResponse().setBody("""{"version":"2.0.22"}""")
           "/api/session" -> MockResponse().setBody("""{"data":{"id":"new-sess","location":{"directory":"/repo"},"title":"新会话","time":{}}}""")
-          "/api/session/new-sess/prompt" -> MockResponse().setResponseCode(204)
+          "/api/session/new-sess/prompt" -> request.promptAdmission()
           else -> MockResponse().setBody("""{"data":[]}""")
         }
       }

@@ -55,7 +55,8 @@ data class ApiCapabilities(
   val fileBrowser: Boolean = true,
   val fileSearch: Boolean = true,
   val fileReferences: Boolean = true,
-  val imageInput: Boolean = true
+  val imageInput: Boolean = true,
+  val promptFileSource: Boolean = false
 ) {
   fun supports(action: SessionAction) = action in actions
   companion object {
@@ -71,7 +72,7 @@ data class ApiCapabilities(
       ),
       diff = true, sessionView = ActionEndpoint("POST", "api/session/{id}/view"),
       archive = ArchiveEndpoint(ActionEndpoint("PATCH", "api/session/{id}")),
-      fork = true, stopShell = true
+      fork = true, stopShell = true, promptFileSource = true
     )
 
     fun fromDocument(document: JSONObject): ApiCapabilities {
@@ -163,12 +164,15 @@ data class ApiCapabilities(
           (!input.has("maxProperties") || input.optInt("maxProperties", 0) >= 1) &&
           schema(before).str("type") == "string"
       }
+      val prompt = paths.obj("/api/session/{sessionID}/prompt").obj("post")
+      val files = schema(body(prompt).obj("properties").obj("files"))
+      val promptFileSource = schema(files.obj("items")).obj("properties").has("source")
       val projectManagement = openCodeProjectCapabilities(document)
       return ApiCapabilities(actions, endpoint("/diff", "GET") != null,
         endpoint("/view", "POST", setOf("idle")), archive, documented = true,
         fork = endpoint("/fork", "POST") != null, stopShell = stopShell, terminal = terminal,
         historicalFork = historicalFork, openCodeProjectManagement = projectManagement.first,
-        openCodeWorktreeManagement = projectManagement.second)
+        openCodeWorktreeManagement = projectManagement.second, promptFileSource = promptFileSource)
     }
 
     /**

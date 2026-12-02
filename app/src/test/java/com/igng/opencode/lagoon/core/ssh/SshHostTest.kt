@@ -137,7 +137,7 @@ class SshHostTest {
     assumeTrue(File("/bin/sh").exists())
     val root = Files.createTempDirectory("lagoon-dsh-upgrade").toFile()
     val home = File(root, "home").apply { mkdirs() }
-    val bin = File(root, "bin").apply { mkdirs() }
+    val bin = File(home, ".local/bin").apply { mkdirs() }
     val dsh = File(bin, "dsh").apply {
       writeText(
         """
@@ -148,7 +148,7 @@ class SshHostTest {
       )
       setExecutable(true)
     }
-    val transport = LocalShellTransport(home, "${bin.absolutePath}:/usr/bin:/bin")
+    val transport = LocalShellTransport(home, "/usr/bin:/bin")
     val bootstrap = SshDshBootstrap(transport, launchCommand = "dsh web", startTimeoutSeconds = 10)
     var launched: FixturePid? = null
     var replacement: FixturePid? = null
@@ -160,6 +160,9 @@ class SshHostTest {
         "a managed start must record the installed dsh fingerprint",
         File(home, ".lagoon-ssh-dsh/web.ver").isFile
       )
+      val invalidCwd = SshDshBootstrap(transport, workingDirectory = File(root, "missing").absolutePath, startTimeoutSeconds = 5)
+      assertTrue(runCatching { invalidCwd.start() }.exceptionOrNull() is SshFailure)
+      assertTrue("an unusable replacement configuration must leave the running service intact", fixturePidAlive(requireNotNull(launched)))
       // Simulate `npm i -g @deepseek-ai/dsh@next`: same command path, new bytes and a newer mtime.
       // The size change keeps the fingerprint deterministic even where mtime has 1s resolution.
       dsh.writeText(

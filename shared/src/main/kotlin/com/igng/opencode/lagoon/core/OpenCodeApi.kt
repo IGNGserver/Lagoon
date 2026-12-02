@@ -503,7 +503,8 @@ class OpenCodeApi internal constructor(
         val delivered = exactHistoryItem(sessionId, itemId) != null
         throw ApiException(409, if (delivered) "原消息已进入会话，编辑草稿已保留" else "原排队消息已消失，编辑草稿已保留")
       }
-      QueuedPromptReplacement.prepare(sessionId, itemId, original, action).also { action.replacement = it }
+      QueuedPromptReplacement.prepare(sessionId, itemId, original, action, capabilities().promptFileSource)
+        .also { action.replacement = it }
     }
     check(replacement.sessionId == sessionId && replacement.itemId == itemId) { "编辑会话已切换" }
     if (replacement.phase == QueueCancelPhase.PREPARED) {
@@ -518,8 +519,13 @@ class OpenCodeApi internal constructor(
         replacement.phase = QueueCancelPhase.ACKNOWLEDGED
       } catch (cancel: CancellationException) {
         throw cancel
-      } catch (_: IOException) {
-        // Inspect both views below even when the cancellation receipt was lost.
+      } catch (error: IOException) {
+        // The native route rejects invalid, unauthorized or missing sessions before cancelling.
+        if (error is ApiException && error.status in setOf(400, 401, 403, 404)) {
+          action.replacement = null
+          throw error
+        }
+        // Inspect both views below when the cancellation receipt was lost.
       }
     }
     if (replacement.phase != QueueCancelPhase.CONFIRMED) {
@@ -546,7 +552,7 @@ class OpenCodeApi internal constructor(
       null
     }
     val receipt = response?.let { runCatching { JSONObject(it).optJSONObject("data") }.getOrNull() }
-    if (receipt?.let(replacement::matchesReceipt) == true) return true
+    if (receipt?.isPromptAdmission(sessionId, action.replacementId) == true) return true
     val inboxItem = exactInboxItem(sessionId, action.replacementId)
     val admitted = if (inboxItem != null) replacement.matchesInbox(inboxItem)
       else exactHistoryItem(sessionId, action.replacementId)?.let(replacement::matchesHistory) == true
@@ -592,7 +598,13 @@ class OpenCodeApi internal constructor(
     if (!agent.isNullOrBlank()) metadata.put("agent", agent)
     if (model != null) metadata.put("model", metadataModel(model))
     if (metadata.length() > 0) body.put("metadata", metadata)
-    retryOnce { request("POST", sessionPath(session.id, "/prompt"), body = body) }
+    val response = retryOnce { request("POST", sessionPath(session.id, "/prompt"), body = body) }
+    val admitted = withContext(Dispatchers.IO) {
+      runCatching { JSONObject(response).optJSONObject("data")?.isPromptAdmission(session.id, id) == true }.getOrDefault(false)
+    }
+    if (!admitted) {
+      throw ApiException(502, "服务未确认这条消息的准入，请核对会话后再操作", code = "delivery/unknown")
+    }
   }
   /** `POST /api/session/{id}/command`: the server expands the command template (never sent as plain text). */
   override suspend fun command(session: Session, name: String, arguments: String, agent: String?, model: ModelChoice?,
@@ -769,6 +781,13 @@ object MessageIds {
     return "msg_$time$tail"
   }
 }
+
+/** Agent hooks can transform the prompt. The receipt identifies the admitted user input by its stable ids. */
+internal fun JSONObject.isPromptAdmission(sessionId: String, messageId: String): Boolean =
+  opt("sessionID") == sessionId && opt("id") == messageId && opt("type") == "user" &&
+    opt("delivery") in listOf(Delivery.QUEUE.wire, Delivery.STEER.wire) &&
+    (optJSONObject("time")?.opt("created") is Number || opt("timeCreated") is Number) &&
+    optJSONObject("payload")?.opt("text") is String
 
 /** Parses one `/api/event` frame (`{id, type, created, location, data}`). */
 internal fun String.toServerEvent(sseId: String): ServerEvent {

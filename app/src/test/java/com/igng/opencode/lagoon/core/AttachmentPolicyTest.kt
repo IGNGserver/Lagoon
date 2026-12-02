@@ -36,9 +36,9 @@ class AttachmentPolicyTest {
 
   @Test fun inlineFilesTravelInPromptFilesAsDataUris() = runBlocking {
     MockWebServer().use { server ->
-      server.enqueue(MockResponse().setResponseCode(204))
+      server.enqueue(promptAdmission("s", "msg_attachment", ""))
       val api = OpenCodeApi(ServerProfile("local", "Local", server.url("/").toString().trimEnd('/'), allowCleartext = true), "secret")
-      api.send(Session("s", "/repo", "Task", 0), "", null, null, inline = listOf(InlineFile("notes.txt", "text/plain", "data:text/plain;base64,SGk=")))
+      api.send(Session("s", "/repo", "Task", 0), "", null, null, id = "msg_attachment", inline = listOf(InlineFile("notes.txt", "text/plain", "data:text/plain;base64,SGk=")))
       val prompt = server.takeRequest()
       assertEquals("/api/session/s/prompt", prompt.requestUrl?.encodedPath)
       val file = JSONObject(prompt.body.readUtf8()).getJSONArray("files").getJSONObject(0)

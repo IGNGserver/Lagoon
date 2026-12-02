@@ -19,9 +19,9 @@ SSH 密码、私钥、口令与硬件/生物识别密钥均由 Android Keystore 
 同一台设备的全部 Harness 共用 `SshTransportPool` 中的**一条已认证 JSch 物理会话**（开启底层 SSH KeepAlive，支持网络切换自动探活恢复），按传输形态分为两类：
 
 1. **本地隧道型（DSH、OpenCode Native）**：
-   - 使用每链路隔离的 `SshForwarder`（本地随机 `127.0.0.1` 端口 + 32 字节随机接入令牌）与隔离的 OkHttp `ConnectionPool`，并在发送凭据前经 `SshVerifiedTunnel` 证明远端 loopback（支持 `127.0.0.1` 与 `[::1]`）监听套接字的进程属主。
-   - **DSH**：由 `SshDshBootstrap` 在 `~/.lagoon-ssh-dsh/` 下管理自己的 `dsh web --host 127.0.0.1 --port 0 --no-open`。启动使用 `flock` 或 macOS 的 Perl 文件锁协调客户端，保留 PID 标记供旧客户端识别，并校验进程代次和安装指纹 `web.ver`。可验证的旧 `~/.dsh-app-remote/` 实例按只读方式复用。启动命令与默认工作目录配置在 DSH Harness 详情中，修改它们不会断开同机其他 Harness。
-   - **OpenCode Native**：附着 `$XDG_STATE_HOME/opencode/service.json` 或所选注册路径。发现只做匿名探活。正式连接校验监听归属后，用受保护的读取核实登录。默认实例的「启动服务」调用 `opencode service start`，「重启服务」调用 `opencode service restart`，启停结果以所选注册重新附着为准。自定义注册由所属进程管理，应用提供刷新与外部管理说明。
+   - 每条链路使用独立的 `SshForwarder` 和 OkHttp 连接池。应用通过随机 `127.0.0.1` 端口和 32 字节随机接入令牌访问本地转发器。
+   - **DSH**：由 `SshDshBootstrap` 在 `~/.lagoon-ssh-dsh/` 下管理自己的 `dsh web --host 127.0.0.1 --port 0 --no-open`。启动使用 `flock` 或 macOS 的 Perl 文件锁协调客户端，保留 PID 标记供旧客户端识别，并校验进程代次和安装指纹 `web.ver`。每次建立 SSH 链路时核实监听进程归属。远端缺少验证所需工具时，使用已核实的启动记录，并在诊断日志中注明。可验证的旧 `~/.dsh-app-remote/` 实例按只读方式复用。启动命令与默认工作目录配置在 DSH Harness 详情中，修改它们不会断开同机其他 Harness。
+   - **OpenCode Native**：附着 `$XDG_STATE_HOME/opencode/service.json` 或所选注册路径。发现只做匿名探活。对于配置了 Basic 凭据的实例，每次建立远端 TCP 连接时，先在该套接字上校验监听归属，再通过同一连接发送请求。后续 HTTP 请求可复用已校验的连接。应用通过受保护的读取核实登录。默认实例的「启动服务」调用 `opencode service start`，「重启服务」调用 `opencode service restart`，启停结果以所选注册重新附着为准。自定义注册由所属进程管理，应用提供刷新与外部管理说明。
 2. **标准流型（Codex、Antigravity ACP、OpenCode ACP）**：
    - 共用 `SshStdioRpcTransport` 在复用的 SSH 会话上打开非 PTY exec 通道，按协议收发 JSONL / JSON-RPC 2.0 帧，并通过同一连接池执行 SFTP 只读工作区浏览（ACP）或目录查询（AGY）。
    - 同样暴露实时 `SshLinkStatus`、支持网络切换恢复与显式重试。

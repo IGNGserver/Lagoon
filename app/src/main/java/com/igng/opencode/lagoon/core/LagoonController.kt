@@ -5324,7 +5324,10 @@ class LagoonController private constructor(private val appContext: Context) {
         if (!op.client.updateQueue(session.id, draft.itemId, draft.edit)) {
           throw ApiException(501, "此服务器不支持修改排队消息")
         }
-        updateState { it.copy(queueEditDrafts = it.queueEditDrafts - target) }
+        updateState { latest ->
+          if (latest.queueEditDrafts[target]?.edit !== draft.edit) latest
+          else latest.copy(queueEditDrafts = latest.queueEditDrafts - target)
+        }
       } finally {
         allOverview.refresh(op.serverId)
       }

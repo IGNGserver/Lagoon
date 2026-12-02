@@ -40,6 +40,7 @@ internal class SshHostLink(
   private val config: SshHostConfig,
   private val secrets: SshSecrets,
   private val transportFactory: SshTransportFactory = JschSshTransportFactory(),
+  private val loginTimeoutMillis: Long = 45_000L,
   private val onStatus: (SshLinkStatus) -> Unit = {}
 ) : Closeable {
   private val mutableStatus = MutableStateFlow(SshLinkStatus())
@@ -367,12 +368,14 @@ internal class SshHostLink(
       try {
         // Exchanging the launch token is the login check; `health()` is a full `session/list` and
         // the first catalog read follows immediately, so it must not run here as well.
-        withTimeout(45_000) { api.probeAuth() }
+        withTimeoutOrNull(loginTimeoutMillis) { api.probeAuth() }
+          ?: throw SshFailure(SshFailureKind.UNRESPONSIVE, "DSH 登录超时，请检查远端服务状态")
       } catch (error: Throwable) {
         runCatching { api.close() }
         if ((error as? ApiException)?.code == DshApi.AUTH_TOKEN_ROTATED) rememberedCookie = ""
         forwarderPool.evictAll()
         forwarder?.dropConnections()
+        if (error is CancellationException) throw error
         throw dshLoginFailure(error)
       }
       if (closed) {
@@ -462,24 +465,32 @@ internal class SshHostLink(
 
   private suspend fun attachOpenCodeGeneration(nextTransport: SshTransport, registration: OpenCodeSshRegistration) {
     val target = SshVerifiedTunnel.openCode(registration)
-    val proof = withContext(Dispatchers.IO) {
-      try {
-        SshVerifiedTunnel.verify(nextTransport, target)
+    val requiresBasic = registration.password != null
+    if (!requiresBasic) {
+      val proof = try {
+        withContext(Dispatchers.IO) { SshVerifiedTunnel.verify(nextTransport, target) }
       } catch (error: SshFailure) {
-        // The registered pid no longer owns the socket: re-read before blaming the network.
         if (error.kind == SshFailureKind.UNRESPONSIVE) throw OpenCodeRegistrationStale(error)
         throw error
       }
+      if (proof != SshVerifiedTunnel.Proof.VERIFIED) throw SshFailure(SshFailureKind.OTHER,
+        "OpenCode 需要设备上的 Python 3（macOS 还需 lsof）才能验证服务身份", retryable = false)
     }
-    // The registration carries a credential, so an unproved listener is never used. DSH may fall
-    // back to its managed start record; an external OpenCode service has no such record.
-    if (proof != SshVerifiedTunnel.Proof.VERIFIED) throw SshFailure(SshFailureKind.OTHER,
-      "OpenCode 需要设备上的 Python 3（macOS 还需 lsof）才能验证服务身份，未发送任何凭据", retryable = false)
     forwarder?.close()
+    // OkHttp sees EOF if the loopback forwarder rejects a socket. Preserve the SSH reason for attach.
+    val proofFailure = java.util.concurrent.atomic.AtomicReference<SshFailure?>()
     val local = SshForwarder { input, output ->
-      val active = transport ?: throw SshFailure(SshFailureKind.DISCONNECTED, "SSH 连接已断开")
-      // The generation was proved once above; later sockets reuse it instead of spawning a helper.
-      SshVerifiedTunnel.openDirect(active, target, input, output)
+      if (requiresBasic) {
+        try {
+          SshVerifiedTunnel.open(nextTransport, target, input, output)
+        } catch (error: SshFailure) {
+          proofFailure.set(error)
+          if (mutableStatus.value.isConnected) lost(error, nextTransport)
+          throw error
+        }
+      } else {
+        SshVerifiedTunnel.openDirect(nextTransport, target, input, output)
+      }
     }
     forwarder = local
     openCodeEndpoint = registration
@@ -491,20 +502,20 @@ internal class SshHostLink(
     )
     val api = OpenCodeApi(runtime, ServerCredentials("opencode", registration.password.orEmpty()), transport = native)
     try {
-      withTimeout(45_000) {
+      withTimeoutOrNull(loginTimeoutMillis) {
         val headers = registration.password?.let { mapOf("Authorization" to Credentials.basic("opencode", it, Charsets.UTF_8)) }.orEmpty()
         val response = native.request("GET", "api/info", headers)
         val info = runCatching { JSONObject(response.body.toString(Charsets.UTF_8)) }.getOrNull()
         val status = registration.validateInfo(response.statusCode, info)
         if (response.statusCode == 503) throw SshFailure(SshFailureKind.UNRESPONSIVE, "OpenCode 服务正在启动或停止")
-        if (response.statusCode in setOf(401, 403)) throw SshFailure(SshFailureKind.LOGIN, "OpenCode 服务认证失败", retryable = false)
+        if (response.statusCode in setOf(401, 403)) throw OpenCodeRegistrationStale(SshFailure(SshFailureKind.LOGIN, "OpenCode 服务认证失败", retryable = false))
         if (status.compatible != DiscoveryValue.YES || status.listening != DiscoveryValue.YES)
           throw OpenCodeRegistrationStale(SshFailure(SshFailureKind.OTHER,
             "OpenCode 注册与运行进程不匹配，请重新发现服务", retryable = false))
         // /api/info can be public. Verify a protected native route before declaring auth ready.
         api.projects()
         api.discoverCapabilities()
-      }
+      } ?: throw SshFailure(SshFailureKind.UNRESPONSIVE, "OpenCode 登录超时，请检查远端服务状态")
       if (closed) throw SshFailure(SshFailureKind.DISCONNECTED, "SSH binding 已关闭", retryable = false)
       val previous = synchronized(this) { client.also { client = api } }
       previous?.close()
@@ -515,6 +526,11 @@ internal class SshHostLink(
       startKeepAlive()
     } catch (error: Throwable) {
       api.close()
+      if (error is CancellationException) throw error
+      proofFailure.get()?.let { failure ->
+        if (failure.kind == SshFailureKind.UNRESPONSIVE) throw OpenCodeRegistrationStale(failure)
+        throw failure
+      }
       if (error is OpenCodeRegistrationStale) throw error
       if (error is ApiException && error.status in setOf(401, 403)) {
         throw OpenCodeRegistrationStale(SshFailure(SshFailureKind.LOGIN, "OpenCode 服务认证失败，请重新发现注册文件", retryable = false))

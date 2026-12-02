@@ -1505,6 +1505,23 @@ class DshApiTest {
     }
   }
 
+  @Test fun protectedIndexFailurePreservesItsStatusAndTheSavedCookie() = runBlocking {
+    MockWebServer().use { server ->
+      val saved = mutableListOf<String>()
+      val auth = DshApi(profile(server), ServerCredentials("dsh", "old-token", browserCookie(server)),
+        onCookie = { saved += it }, hostHeader = "127.0.0.1:45678")
+      server.enqueue(MockResponse().setResponseCode(401))
+      server.enqueue(MockResponse().setResponseCode(403))
+      try {
+        val error = runCatching { auth.probeAuth() }.exceptionOrNull() as ApiException
+        assertEquals(403, error.status)
+        assertEquals("http/403", error.code)
+        assertTrue(saved.isEmpty())
+        assertEquals(2, server.requestCount)
+      } finally { auth.close() }
+    }
+  }
+
   @Test fun acceptedTunneledFallbackCanBeUsedButNeverReplaysTheWriteAfterRevocation() = runBlocking {
     MockWebServer().use { server ->
       val cookie = browserCookie(server)

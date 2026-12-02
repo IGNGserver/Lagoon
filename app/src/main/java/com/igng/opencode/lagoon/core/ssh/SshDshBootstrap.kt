@@ -80,6 +80,7 @@ internal class SshDshBootstrap(
   private fun shell(script: String): String = script.trimIndent().replace('§', '$') + "\n"
 
   private fun prelude(): String = buildString {
+    appendLine(SshExecutableSearch.prologue)
     appendLine("umask 077")
     appendLine("LC_ALL=C; export LC_ALL")
     appendLine("D=\"\$HOME/.lagoon-ssh-dsh\"")
@@ -348,7 +349,6 @@ internal class SshDshBootstrap(
   }
 
   private fun dshSearch(required: Boolean): String = buildString {
-    appendLine(SshExecutableSearch.prologue)
     if (required) appendLine("if ! command -v dsh >/dev/null 2>&1; then printf 'LAGOON nodsh\\n'; exit 127; fi")
     appendLine("if command -v dsh >/dev/null 2>&1; then printf 'LAGOON dsh %s\\n' \"\$(command -v dsh)\"; fi")
   }
@@ -380,8 +380,6 @@ internal class SshDshBootstrap(
         _kind "§D/web.§NAME" file
         [ "§KIND" != other ] || { printf 'LAGOON unusable\n'; exit 70; }
       done
-      # The previous generation is stale; stop it only if the existing record proves ownership.
-      _stop_ours
     """))
     append(dshSearch(required = command == DEFAULT_DSH_LAUNCH_COMMAND))
     val cwd = workingDirectory?.trim()
@@ -389,6 +387,8 @@ internal class SshDshBootstrap(
       appendLine("cd ${SshShell.remotePathExpr(cwd)} || { printf 'LAGOON nocwd\\n'; exit 71; }")
     }
     append(shell("""
+      # Validate the new binary and cwd before stopping a usable previous generation.
+      _stop_ours
       # Only our own stale metadata can be replaced; legacy files are never written or removed.
       rm -f "§D/web.pid" "§D/web.st" "§D/web.boot" "§D/web.ver" "§D/web.cmd" "§D/web.cwd" "§D/web.log" ||
         { printf 'LAGOON metadata\n'; exit 1; }

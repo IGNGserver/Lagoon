@@ -463,14 +463,13 @@ class DshApi(
           .header("Accept", "text/html").get().build()
         val status = try {
           runHttpCall(request, noRetry = true) { it.code }
-        } catch (_: IOException) {
-          throw rotationFailure(error, notifyRotation)
+        } catch (failure: IOException) {
+          throw ApiException(0, "无法验证已保存的 DSH 登录状态：${failure.message.orEmpty()}")
         }
         if (status in 200..299) return@withLock saved.also(::adopt)
-        if (status == 401) {
-          cookieRejected = true
-          runCatching { onCookie("") }
-        }
+        if (status != 401) throw ApiException(status, httpMessage(status), "http/$status")
+        cookieRejected = true
+        runCatching { onCookie("") }
       }
       throw rotationFailure(error, notifyRotation)
     }
@@ -2711,17 +2710,16 @@ class DshApi(
   }
 
   /** Apply per-key watermarks so a partial delta cannot suppress a baseline for another key. */
-  private fun applyQuestionProjection(sessionId: String, values: JSONObject, seq: Long?, cached: Boolean = false) {
+  private fun applyQuestionProjection(sessionId: String, values: JSONObject, seq: Long?, complete: Boolean = false) {
     val previous = questionProjections[sessionId].orEmpty()
     val merged = previous.toMutableMap()
     for (key in questionProjectionKeys) {
       val raw = values.opt(key)
-      if (raw == null || raw == JSONObject.NULL) continue
+      if (raw == null && !complete) continue
       val current = previous[key]
-      if (cached && current != null) continue
       if (current?.seq != null && (seq == null || seq <= current.seq)) continue
-      if (raw !is JSONObject) throw IOException("DSH 提问投影字段无效：$key")
-      merged[key] = QuestionProjection(raw, seq)
+      if (raw != null && raw != JSONObject.NULL && raw !is JSONObject) throw IOException("DSH 提问投影字段无效：$key")
+      merged[key] = QuestionProjection(raw as? JSONObject, seq)
     }
     if (merged == previous) return
     val body = JSONObject()
@@ -2746,17 +2744,24 @@ class DshApi(
     val values = block.optJSONObject("values") ?: throw IOException("提问投影缺少 values")
     return when (block.str("kind")) {
       "sequenced" -> {
-        applyQuestionProjection(sessionId, values, questionCut(block, "asOfSeq"))
-        values.optJSONObject("userQuestions") != null
+        applyQuestionProjection(sessionId, values, questionCut(block, "asOfSeq"), complete = true)
+        true
       }
-      "migration-required" -> {
-        applyQuestionProjection(sessionId, values, null, cached = true)
-        false
+      // Migration hints describe persisted data. Only live delivery or a current projection
+      // can grant a route for submitting an answer.
+      "migration-required" -> false
+      "" -> when {
+        // 0.2.0 returned SessionProjectionBaseline directly, with an exact asOfSeq.
+        block.has("asOfSeq") -> {
+          applyQuestionProjection(sessionId, values, questionCut(block, "asOfSeq"), complete = true)
+          true
+        }
+        questionProjections[sessionId] === before -> {
+          applyQuestionProjection(sessionId, values, null)
+          values.optJSONObject("userQuestions") != null
+        }
+        else -> false
       }
-      "" -> if (questionProjections[sessionId] === before) {
-        applyQuestionProjection(sessionId, values, null)
-        values.optJSONObject("userQuestions") != null
-      } else false
       else -> throw IOException("DSH 提问投影类型无效")
     }
   }
@@ -2799,7 +2804,7 @@ class DshApi(
                   for (id in projections.keys()) {
                     if (deletedSessionEpochs[id] != null) continue
                     val block = projections.getJSONObject(id)
-                    applyQuestionProjection(id, block.getJSONObject("values"), questionCut(block, "asOfSeq"))
+                    applyQuestionProjection(id, block.getJSONObject("values"), questionCut(block, "asOfSeq"), complete = true)
                     attached += id
                   }
                   questionControlSessions = attached
@@ -2810,8 +2815,22 @@ class DshApi(
                   if (!baseline.isCompleted) throw IOException("DSH 控制流未先提供基线")
                   val id = frame.str("sessionId")
                   if (id.isNotBlank() && deletedSessionEpochs[id] == null) {
-                    applyQuestionProjection(id, frame.getJSONObject("changes"), questionCut(frame, "seq"))
-                    if (id !in questionControlSessions) questionControlSessions = questionControlSessions + id
+                    val values = JSONObject()
+                    if (frame.has("changes")) {
+                      val changes = frame.getJSONArray("changes")
+                      for (index in 0 until changes.length()) {
+                        val change = changes.getJSONObject(index)
+                        val key = change.getString("key")
+                        if (key in questionProjectionKeys) values.put(key, change.get("val"))
+                      }
+                    } else {
+                      // 0.2.0 and 0.2.1 emitted a separate frame for every changed key.
+                      val key = frame.getString("key")
+                      if (key in questionProjectionKeys) values.put(key, frame.get("value"))
+                    }
+                    applyQuestionProjection(id, values, questionCut(frame, "seq"))
+                    if (values.has("userQuestions") && id !in questionControlSessions)
+                      questionControlSessions = questionControlSessions + id
                   }
                 }
               }
@@ -2828,8 +2847,7 @@ class DshApi(
         } catch (cancel: CancellationException) {
           throw cancel
         } catch (error: Exception) {
-          if (error is ApiException && error.code in setOf("gateway/method-unavailable",
-              "gateway/method-not-found", "gateway/service-unavailable")) return@launch
+          if (error is ApiException && (error.isDshMethodUnavailable || error.code == "gateway/method-not-found")) return@launch
           Diagnostics.warn("DshApi", "提问控制流暂不可用", error)
         } finally {
           synchronized(listingApplyLock) {
@@ -3565,10 +3583,13 @@ class DshApi(
     val goalEpoch = goalCacheEpoch(id)
     val before = synchronized(listingApplyLock) { questionProjections[id] }
     val result = call("session/projections", requestArgs(JSONObject().put("sessionId", id)))
-    synchronized(listingApplyLock) { applyQuestionRead(id, result, before) }
-    val value = result as? JSONObject ?: return@withContext ComposerContext()
-    val values = value.obj("values")
-    ComposerContext(inbox = inboxMessages(values), todos = values.todoProjection(),
+    val inbox = synchronized(listingApplyLock) {
+      applyQuestionRead(id, result, before)
+      questionProjections[id]?.get("inbox")?.value
+    }
+    val values = (result as? JSONObject)?.optJSONObject("values")
+      ?: return@withContext ComposerContext(inbox = inboxMessages(inbox))
+    ComposerContext(inbox = inboxMessages(inbox), todos = values.todoProjection(),
       goal = if (values.has("goal")) mergeGoalRead(id, values.goalProjection(), startedEpoch = goalEpoch)
          else synchronized(goalCacheLock) { latestGoalViews[id].takeIf { goalEpoch != goalCacheEpoch(id) } })
   }
@@ -3576,9 +3597,8 @@ class DshApi(
   override suspend fun inbox(id: String): List<Message> = composerContext(id).inbox
 
   /** `inbox` 投影（`next-turn` 等待当前轮，`next-step` 下一步）折算成排队消息。 */
-  private fun inboxMessages(values: JSONObject): List<Message> {
-    val inbox = values.obj("inbox")
-    if (inbox.length() == 0) return emptyList()
+  private fun inboxMessages(inbox: JSONObject?): List<Message> {
+    if (inbox == null || inbox.length() == 0) return emptyList()
     val now = System.currentTimeMillis()
     val out = mutableListOf<Message>()
     for ((key, queued) in listOf("next-turn" to true, "next-step" to false)) {
@@ -4583,9 +4603,18 @@ class DshApi(
     val relevant = sessionIds + listOfNotNull(questionSession) + pendingQuestions.values.map { it.sessionId }
     val verified = synchronized(listingApplyLock) {
       relevant.filterTo(mutableSetOf()) { id -> id in questionControlSessions &&
-        questionProjections[id]?.get("userQuestions")?.let { it.seq != null && it.value != null } == true }
+        questionProjections[id]?.get("userQuestions")?.seq != null }
     }
-    for (id in relevant - verified) if (refreshQuestionProjection(id)) verified += id
+    for (id in relevant - verified) {
+      try {
+        if (refreshQuestionProjection(id)) verified += id
+      } catch (cancel: CancellationException) {
+        throw cancel
+      } catch (error: Exception) {
+        Diagnostics.warn("DshApi", "会话提问对账未完成", error)
+        if (error.isRetryableTransportFailure() || (error as? ApiException)?.status in setOf(401, 403)) break
+      }
+    }
     return QuestionRecovery(questionForms(), verified)
   }
 

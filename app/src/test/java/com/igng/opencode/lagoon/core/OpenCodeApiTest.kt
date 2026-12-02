@@ -7,6 +7,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +20,17 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /** Requests and payloads against the OpenCode 2.x contract (`packages/protocol`). */
+internal fun promptAdmission(sessionId: String, id: String, text: String, delivery: String = "steer"): MockResponse {
+  val item = JSONObject().put("id", id).put("sessionID", sessionId).put("type", "user").put("delivery", delivery)
+    .put("time", JSONObject().put("created", 1)).put("payload", JSONObject().put("text", text))
+  return MockResponse().setBody(JSONObject().put("data", item).toString())
+}
+
+internal fun RecordedRequest.promptAdmission(): MockResponse {
+  val input = JSONObject(body.clone().readUtf8())
+  return promptAdmission(requestUrl!!.pathSegments[2], input.getString("id"), input.getString("text"), input.getString("delivery"))
+}
+
 class OpenCodeApiTest {
   // Match the fixture's loopback listener exactly; write retries must not hide localhost IPv6/IPv4 mismatches.
   private fun api(server: MockWebServer) = OpenCodeApi(ServerProfile("local", "Local", server.url("/").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'), "opencode", allowCleartext = true), "secret")
@@ -88,7 +100,8 @@ class OpenCodeApiTest {
 
   @Test fun promptCarriesClientIdDeliveryMetadataAndInlineFilesAfterSwitchingSelection() = runBlocking {
     MockWebServer().use { server ->
-      repeat(3) { server.enqueue(MockResponse().setResponseCode(204)) }
+      repeat(2) { server.enqueue(MockResponse().setResponseCode(204)) }
+      server.enqueue(promptAdmission("ses_1", "msg_fixed", "Fix it"))
       val api = api(server)
       api.send(Session("ses_1", "/repo", "Task", 0), "Fix it", "build", ModelChoice("openai", "gpt", "GPT", "high"),
         inline = listOf(InlineFile("a.png", "image/png", "data:image/png;base64,AAA=")), id = "msg_fixed")
@@ -113,8 +126,9 @@ class OpenCodeApiTest {
 
   @Test fun defaultVariantIsOmittedFromTheModelReference() = runBlocking {
     MockWebServer().use { server ->
-      repeat(2) { server.enqueue(MockResponse().setResponseCode(204)) }
-      api(server).send(Session("ses_1", "/repo", "Task", 0), "hello", null, ModelChoice("openai", "gpt", "GPT"))
+      server.enqueue(MockResponse().setResponseCode(204))
+      server.enqueue(promptAdmission("ses_1", "msg_model", "hello"))
+      api(server).send(Session("ses_1", "/repo", "Task", 0), "hello", null, ModelChoice("openai", "gpt", "GPT"), id = "msg_model")
       server.takeRequest() // POST /model
       val prompt = server.takeRequest()
       val model = JSONObject(prompt.body.readUtf8()).getJSONObject("metadata").getJSONObject("model")
@@ -124,10 +138,23 @@ class OpenCodeApiTest {
 
   @Test fun followingTheSessionSelectionSendsOnlyThePrompt() = runBlocking {
     MockWebServer().use { server ->
-      server.enqueue(MockResponse().setResponseCode(200).setBody("""{"data":{}}"""))
-      api(server).send(Session("ses_1", "/repo", "Task", 0), "hello", null, null)
+      server.enqueue(promptAdmission("ses_1", "msg_hello", "expanded hello"))
+      api(server).send(Session("ses_1", "/repo", "Task", 0), "hello", null, null, id = "msg_hello")
       assertEquals("/api/session/ses_1/prompt", server.takeRequest().requestUrl?.encodedPath)
       assertEquals(1, server.requestCount)
+    }
+  }
+
+  @Test fun missingOrUnrelatedPromptReceiptLeavesAdmissionUnknown() = runBlocking {
+    MockWebServer().use { server ->
+      val client = api(server)
+      for (receipt in listOf(MockResponse().setResponseCode(204), promptAdmission("other", "msg_sent", "hello"),
+        promptAdmission("ses_1", "msg_other", "hello"))) {
+        server.enqueue(receipt)
+        val failure = runCatching { client.send(Session("ses_1", "/repo", "T", 0), "hello", id = "msg_sent") }.exceptionOrNull()
+        assertEquals("delivery/unknown", (failure as ApiException).code)
+      }
+      assertEquals(3, server.requestCount)
     }
   }
 
@@ -588,8 +615,8 @@ class OpenCodeApiTest {
    */
   @Test fun promptMetadataRecordsTheModelUnderModelID() = runBlocking {
     MockWebServer().use { server ->
-      server.enqueue(MockResponse().setResponseCode(200).setBody("""{"data":{}}"""))
-      api(server).send(Session("ses_1", "/repo", "T", 0), "hi", agent = "build",
+      server.enqueue(promptAdmission("ses_1", "msg_model", "hi", "queue"))
+      api(server).send(Session("ses_1", "/repo", "T", 0), "hi", agent = "build", id = "msg_model",
         model = ModelChoice("anthropic", "claude-x", "Claude X", variant = "high"), delivery = Delivery.QUEUE)
       val request = server.takeRequest()
       assertEquals("/api/session/ses_1/prompt", request.requestUrl?.encodedPath)
@@ -628,9 +655,13 @@ class OpenCodeApiTest {
   @Test fun editingRetainsResolvedImagesSelectionsAndContextBeforeCancelling() = runBlocking {
     MockWebServer().use { server ->
       val edit = QueueAction.Edit("new @image")
-      server.queueConfirmedCancellation()
+      val client = api(server)
+      server.enqueue(promptFileContract(supportsSource = true))
+      assertTrue(client.discoverCapabilities().promptFileSource)
+      assertEquals("/openapi.json", server.takeRequest().path)
+      server.queueConfirmedCancellation(queuedFileReference)
       server.enqueue(queueReceipt(edit))
-      assertTrue(api(server).updateQueue("ses_1", "msg_9", edit))
+      assertTrue(client.updateQueue("ses_1", "msg_9", edit))
       assertEquals(listOf(
         "GET /api/session/ses_1/inbox", "GET /api/session/ses_1/message/msg_9", "DELETE /api/session/ses_1/inbox/msg_9",
         "GET /api/session/ses_1/inbox", "GET /api/session/ses_1/message/msg_9"
@@ -653,10 +684,56 @@ class OpenCodeApiTest {
       assertEquals(4, file.obj("mention").getInt("start"))
       assertEquals("@image", file.obj("mention").str("text"))
 
-      val originalMessage = JSONObject(queuedOriginal).arr("data").getJSONObject(0).toInboxMessage()!!
+      val originalMessage = JSONObject(queuedFileReference).arr("data").getJSONObject(0).toInboxMessage()!!
       val originalRow = TranscriptRows.build(listOf(originalMessage)).single { it.key == "user:msg_9" }
       assertEquals("old @image", originalRow.text)
       assertEquals("data:image/png;base64,AAA=", originalRow.attachments.single().url)
+    }
+  }
+
+  @Test fun olderNativeServerAcceptsInlineBytesAndPreservesAnUnrepresentableFileReference() = runBlocking {
+    MockWebServer().use { server ->
+      val client = api(server)
+      server.enqueue(promptFileContract(supportsSource = false))
+      assertFalse(client.discoverCapabilities().promptFileSource)
+      server.takeRequest()
+      server.enqueue(MockResponse().setBody(queuedFileReference))
+      val failure = runCatching { client.updateQueue("ses_1", "msg_9", QueueAction.Edit("new @image")) }.exceptionOrNull()
+      assertEquals(422, (failure as ApiException).status)
+      assertEquals("GET", server.takeRequest().method)
+
+      val edit = QueueAction.Edit("new @image")
+      server.queueConfirmedCancellation()
+      server.enqueue(queueReceipt(edit))
+      assertTrue(client.updateQueue("ses_1", "msg_9", edit))
+      repeat(5) { server.takeRequest() }
+      val input = JSONObject(server.takeRequest().body.readUtf8()).arr("files").getJSONObject(0)
+      assertEquals("data:image/png;base64,AAA=", input.str("uri"))
+      assertFalse(input.has("source"))
+    }
+  }
+
+  private fun promptFileContract(supportsSource: Boolean): MockResponse {
+    val source = if (supportsSource) ""","source":{"type":"object"}""" else ""
+    return MockResponse().setBody("""
+      {"paths":{"/api/session/{sessionID}/prompt":{"post":{"requestBody":{"content":{"application/json":{"schema":{
+        "properties":{"files":{"type":"array","items":{"${'$'}ref":"#/components/schemas/PromptInput.FileAttachment"}}}
+      }}}}}}},"components":{"schemas":{"PromptInput.FileAttachment":{
+        "type":"object","properties":{"uri":{"type":"string"}$source},"required":["uri"],"additionalProperties":false
+      }}}}
+    """.trimIndent())
+  }
+
+  @Test fun rejectedCancelLeavesTheOriginalEditableAndPreservesTheHttpError() = runBlocking {
+    MockWebServer().use { server ->
+      server.enqueue(MockResponse().setBody(queuedOriginal))
+      server.enqueue(noOriginalMessage())
+      server.enqueue(MockResponse().setResponseCode(401).setBody("""{"message":"sign in again"}"""))
+      val edit = QueueAction.Edit("new @image")
+      val failure = runCatching { api(server).updateQueue("ses_1", "msg_9", edit) }.exceptionOrNull()
+      assertEquals(401, (failure as ApiException).status)
+      assertNull(edit.replacement)
+      assertEquals(3, server.requestCount)
     }
   }
 
@@ -773,8 +850,8 @@ class OpenCodeApiTest {
     }
   }
 
-  private fun MockWebServer.queueConfirmedCancellation() {
-    enqueue(MockResponse().setBody(queuedOriginal))
+  private fun MockWebServer.queueConfirmedCancellation(original: String = queuedOriginal) {
+    enqueue(MockResponse().setBody(original))
     enqueue(noOriginalMessage())
     enqueue(MockResponse().setResponseCode(204))
     enqueue(MockResponse().setBody("""{"data":[]}"""))
@@ -790,11 +867,15 @@ class OpenCodeApiTest {
       "payload":{"text":"context new @image"}}}"""
   )
 
+  private val queuedFileReference: String get() = queuedOriginal.replace(
+    """{"type":"inline"}""", """{"type":"uri","uri":"file:///repo/a.png"}"""
+  )
+
   private val queuedOriginal = """
     {"data":[{"id":"msg_9","sessionID":"ses_1","type":"user","delivery":"queue","time":{"created":1},
       "payload":{"text":"context old @image",
         "metadata":{"displayText":"old @image","agent":"build","model":{"providerID":"openai","modelID":"model"}},
-        "files":[{"data":"AAA=","mime":"image/png","source":{"type":"uri","uri":"file:///repo/a.png"},"name":"a.png",
+        "files":[{"data":"AAA=","mime":"image/png","source":{"type":"inline"},"name":"a.png",
           "mention":{"start":4,"end":10,"text":"@image"}}],
         "agents":[{"name":"repo"}],"skills":[{"id":"skill_x","name":"skill","text":"skill contents"}]}}]}
   """.trimIndent()

@@ -85,10 +85,9 @@ class SshOpenCodeLinkTest {
         withTimeout(TIMEOUT_MILLIS) { client.renameSession(session, "Renamed through SSH") }
         val rename = assertRequest(server, "PATCH", "/api/session/ses_tunnel")
         assertEquals("Renamed through SSH", JSONObject(rename.body.readUtf8()).getString("title"))
-        // One proved generation, then plain tunnels: no helper process per HTTP connection.
+        // A reusable HTTP socket retains its verified channel for later calls.
         assertEquals(1, fixture.transport.verifiedChannels.size)
-        assertTrue(fixture.transport.tunnels.isNotEmpty())
-        assertTrue(fixture.transport.tunnels.all { it.port == server.port })
+        assertTrue(fixture.transport.tunnels.isEmpty())
         fixture.assertOnlyReadOnlyDiscovery()
 
         // NO_RESPONSE keeps a concrete HTTP call pending; receipt is the synchronization barrier.
@@ -200,6 +199,36 @@ class SshOpenCodeLinkTest {
     }
   }
 
+  @Test fun infoChallengeRereadsRotatedRegistrationOnTheSameListener() = runBlocking {
+    MockWebServer().use { server ->
+      server.dispatcher = openCodeDispatcher()
+      server.start(InetAddress.getByName(LOOPBACK), 0)
+      LinkFixture(server, firstPassword = "outdated").use { fixture ->
+        fixture.link.awaitHarness(TIMEOUT_MILLIS)
+        val challenge = server.takeRequest(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)!!
+        assertEquals("/api/info", challenge.path)
+        assertEquals(Credentials.basic("opencode", "outdated"), challenge.getHeader("Authorization"))
+        assertRequest(server, "GET", "/api/info")
+        assertRequest(server, "GET", "/api/project")
+        assertRequest(server, "GET", "/openapi.json")
+        assertEquals(2, fixture.transport.scripts.size)
+        assertEquals(1, fixture.factory.connects.get())
+      }
+    }
+  }
+
+  @Test fun slowInfoIsARetryableAttachFailure() = runBlocking {
+    MockWebServer().use { server ->
+      server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+      server.start(InetAddress.getByName(LOOPBACK), 0)
+      LinkFixture(server, loginTimeoutMillis = 300L).use { fixture ->
+        val failure = runCatching { fixture.link.awaitHarness(TIMEOUT_MILLIS) }.exceptionOrNull() as SshFailure
+        assertTrue(failure.retryable)
+        assertEquals(SshFailureKind.UNRESPONSIVE, failure.kind)
+      }
+    }
+  }
+
   @Test fun publicInfoDoesNotCompleteLinkWhenProtectedProjectsDenyAuthentication() = runBlocking {
     MockWebServer().use { server ->
       server.dispatcher = object : Dispatcher() {
@@ -220,17 +249,50 @@ class SshOpenCodeLinkTest {
     }
   }
 
-  @Test fun deniedListenerProofPreventsAllCredentialBearingRequests() = runBlocking {
+  @Test fun eachNewCredentialedSocketUsesItsOwnVerifiedChannel() = runBlocking {
     MockWebServer().use { server ->
-      server.dispatcher = openCodeDispatcher()
+      val native = openCodeDispatcher()
+      server.dispatcher = object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse =
+          native.dispatch(request).setHeader("Connection", "close")
+      }
       server.start(InetAddress.getByName(LOOPBACK), 0)
-      LinkFixture(server, allowProof = false).use { fixture ->
-        val failure = runCatching { fixture.link.awaitHarness(TIMEOUT_MILLIS) }.exceptionOrNull() as SshFailure
-        assertEquals(SshFailureKind.OTHER, failure.kind)
-        assertEquals(SshLinkPhase.FAILED, fixture.link.status.value.phase)
-        assertEquals(0L, fixture.link.generationId)
+      LinkFixture(server).use { fixture ->
+        fixture.link.awaitHarness(TIMEOUT_MILLIS)
+        assertRequest(server, "GET", "/api/info")
+        assertRequest(server, "GET", "/api/project")
+        assertRequest(server, "GET", "/openapi.json")
+        assertEquals(3, fixture.transport.verifiedChannels.size)
         assertTrue(fixture.transport.tunnels.isEmpty())
-        assertEquals(0, server.requestCount)
+      }
+    }
+  }
+
+  @Test fun passwordlessRegistrationRetainsGenerationProofAndDirectForwarding() = runBlocking {
+    MockWebServer().use { server ->
+      server.dispatcher = openCodeDispatcher(expectedAuth = null)
+      server.start(InetAddress.getByName(LOOPBACK), 0)
+      LinkFixture(server, firstPassword = null).use { fixture ->
+        fixture.link.awaitHarness(TIMEOUT_MILLIS)
+        assertEquals(1, fixture.transport.verifiedChannels.size)
+        assertTrue(fixture.transport.tunnels.isNotEmpty())
+      }
+    }
+  }
+
+  @Test fun deniedOrUnsupportedSocketProofStopsBasicAuthBeforeForwarding() = runBlocking {
+    for (proofReply in listOf("LAGOON_SOCKET_UNVERIFIED_V1", "LAGOON_SOCKET_UNSUPPORTED_V1")) {
+      MockWebServer().use { server ->
+        server.dispatcher = openCodeDispatcher()
+        server.start(InetAddress.getByName(LOOPBACK), 0)
+        LinkFixture(server, proofReply = proofReply).use { fixture ->
+          val failure = runCatching { fixture.link.awaitHarness(TIMEOUT_MILLIS) }.exceptionOrNull() as SshFailure
+          assertEquals(SshFailureKind.OTHER, failure.kind)
+          assertFalse(failure.retryable)
+          assertEquals(0L, fixture.link.generationId)
+          assertTrue(fixture.transport.tunnels.isEmpty())
+          assertEquals(0, server.requestCount)
+        }
       }
     }
   }
@@ -249,9 +311,9 @@ class SshOpenCodeLinkTest {
     }
   }
 
-  private fun openCodeDispatcher(infoPid: Int = PID): Dispatcher = object : Dispatcher() {
+  private fun openCodeDispatcher(infoPid: Int = PID, expectedAuth: String? = BASIC_AUTH): Dispatcher = object : Dispatcher() {
     override fun dispatch(request: RecordedRequest): MockResponse {
-      if (request.getHeader("Authorization") != BASIC_AUTH) return MockResponse().setResponseCode(401)
+      if (request.getHeader("Authorization") != expectedAuth) return MockResponse().setResponseCode(401)
       return when (request.method to request.path) {
         "GET" to "/api/info" -> json("""{"pid":$infoPid,"version":"$VERSION"}""")
         "GET" to "/api/project" -> json("""[{"id":"project_tunnel","worktree":"/repo"}]""")
@@ -319,11 +381,17 @@ class SshOpenCodeLinkTest {
     return request
   }
 
-  private class LinkFixture(server: MockWebServer, serviceAlive: Boolean = true, allowProof: Boolean = true) : Closeable {
+  private class LinkFixture(
+    server: MockWebServer,
+    serviceAlive: Boolean = true,
+    proofReply: String = "LAGOON_SOCKET_READY_V1",
+    firstPassword: String? = PASSWORD,
+    loginTimeoutMillis: Long = 45_000L
+  ) : Closeable {
     private val job = SupervisorJob()
     private val scope = CoroutineScope(job + Dispatchers.IO)
     val steps = CopyOnWriteArrayList<SshLinkStep>()
-    val transport = LoopbackTransport(server.port, serviceAlive, allowProof)
+    val transport = LoopbackTransport(server.port, serviceAlive, proofReply, firstPassword)
     val factory = PinnedFactory(transport)
     private val config = SshHostConfig("ssh-host", "SSH fixture", "ssh.example.test", user = "ssh-user",
       // OpenCode must ignore the saved host's DSH launch command even when one is present.
@@ -332,7 +400,7 @@ class SshOpenCodeLinkTest {
       username = "not-the-native-user", protocol = HarnessProtocol.OPENCODE_NATIVE, deviceId = config.id,
       config = HarnessConfig.OpenCodeNative(REGISTRATION_PATH))
     val link = SshHostLink(scope, profile, config, SshSecrets(password = "ssh-fixture-password"), factory,
-      onStatus = { steps += it.step })
+      loginTimeoutMillis = loginTimeoutMillis, onStatus = { steps += it.step })
 
     fun assertOnlyReadOnlyDiscovery() {
       // One read, plus at most one re-read after a stale registration.
@@ -381,7 +449,8 @@ class SshOpenCodeLinkTest {
   private class LoopbackTransport(
     private val serverPort: Int,
     private val serviceAlive: Boolean,
-    private val allowProof: Boolean
+    private val proofReply: String,
+    private val firstPassword: String?
   ) : SshTransport {
     private val closed = AtomicBoolean()
     private val workers = Executors.newCachedThreadPool { task ->
@@ -399,7 +468,7 @@ class SshOpenCodeLinkTest {
       scripts += script
       execTimeouts += timeoutMillis
       val raw = JSONObject().put("id", "external-opencode-generation").put("version", VERSION)
-        .put("url", "http://$LOOPBACK:$serverPort/").put("pid", PID).put("password", PASSWORD).toString()
+        .put("url", "http://$LOOPBACK:$serverPort/").put("pid", PID).put("password", if (scripts.size == 1) firstPassword else PASSWORD).toString()
       val observation = JSONObject().put("state", "present").put("path", REGISTRATION_PATH)
         .put("rawBase64", Base64.getEncoder().encodeToString(raw.toByteArray(Charsets.UTF_8)))
         .put("info", if (serviceAlive) JSONObject().put("ok", true).put("status", 200).put("pid", PID).put("version", VERSION)
@@ -435,7 +504,7 @@ class SshOpenCodeLinkTest {
       check(!isClosed)
       check(script.contains("command -v python3") && script.contains("python3 -u -c "))
       val socket = Socket(LOOPBACK, serverPort)
-      FakeVerifiedChannel(socket, serverPort, allowProof).also { verifiedChannels += it }
+      FakeVerifiedChannel(socket, serverPort, proofReply).also { verifiedChannels += it }
     }
 
     override fun probeTunnel(host: String, port: Int, timeoutMillis: Long): Boolean =
@@ -459,11 +528,11 @@ class SshOpenCodeLinkTest {
     }
   }
 
-  private class FakeVerifiedChannel(private val socket: Socket, val port: Int, allowProof: Boolean) : SshExecChannel {
+  private class FakeVerifiedChannel(private val socket: Socket, val port: Int, proofReply: String) : SshExecChannel {
     override val stdin: OutputStream = socket.getOutputStream()
     override val stdout: InputStream = SequenceInputStream(
       ByteArrayInputStream(
-        (if (allowProof) "LAGOON_SOCKET_READY_V1\n" else "LAGOON_SOCKET_UNVERIFIED_V1\n").toByteArray(Charsets.US_ASCII)
+        ("$proofReply\n").toByteArray(Charsets.US_ASCII)
       ), socket.getInputStream())
     override val stderr: InputStream = ByteArrayInputStream(ByteArray(0))
     override val isOpen: Boolean get() = !socket.isClosed

@@ -170,11 +170,12 @@ class AgyApi(
         .sortedWith(sessionActivityOrder)
       return ApiPage(known, null)
     }
+    val nativeAdditionalDirectories = hasNativeAdditionalDirectories()
     val params = JSONObject()
-    if (requested != null) params.put("cwd", requested)
+    // The list filter addresses cwd. Additional roots are matched from SessionInfo on each page.
+    if (requested != null && !nativeAdditionalDirectories) params.put("cwd", requested)
     if (!cursor.isNullOrBlank()) params.put("cursor", cursor)
     val listed = rpc("session/list", params)
-    val nativeAdditionalDirectories = hasNativeAdditionalDirectories()
     // Some AGY versions return a global page even when cwd was supplied. Preserve
     // the server cursor and check every Host-reported workspace, not only its first.
     val needsLegacyLookup = requested != null && providerId == "antigravity" && !nativeAdditionalDirectories &&
@@ -186,7 +187,7 @@ class AgyApi(
       val parsed = parseSession(value)
       val native = if (nativeAdditionalDirectories)
         workspacePaths(value.optJSONArray("additionalDirectories"), AgyPath::fromProtocol) else emptyList()
-      val legacy = workspacePaths(value.optJSONArray("_lagoonWorkspaces")) { it }
+      val legacy = if (needsLegacyLookup) workspacePaths(value.optJSONArray("_lagoonWorkspaces")) { it } else emptyList()
       val locations = (listOf(parsed.directory) + native + legacy).distinct()
       sessionDirectories[parsed.id] = locations
       val selected = if (requested == null) {
@@ -285,13 +286,22 @@ class AgyApi(
       if (id in loaded || id in active) return
       initialize()
       if (!canLoadSession()) throw ApiException(501, "当前 $healthLabel 未提供历史重放；仍可新建会话")
-      val session = knownSession ?: session(id)
+      val session = if (knownSession == null ||
+        (hasNativeAdditionalDirectories() && canListSessions() && id !in sessionDirectories.keys)) session(id)
+      else knownSession
       require(session.id == id && validPath(session.directory)) { "ACP 历史会话身份或工作目录无效" }
       sessions[id] = session
       synchronized(stateLock) { replaying.add(id); liveDuringReplay[id] = ReplayBuffer(); histories[id] = mutableListOf(); lastKind.remove(id) }
       try {
         transport.subscribe(id)
-        val response = rpc("session/load", JSONObject().put("sessionId", id).put("cwd", session.directory).put("mcpServers", JSONArray()))
+        // The visible project can be a secondary root. ACP load requires the original cwd and
+        // treats omitted additionalDirectories as an empty active root set.
+        val params = JSONObject().put("sessionId", id).put("mcpServers", JSONArray())
+        val roots = sessionDirectories[id].orEmpty()
+        params.put("cwd", roots.firstOrNull() ?: session.directory)
+        if (hasNativeAdditionalDirectories() && roots.size > 1)
+          params.put("additionalDirectories", JSONArray(roots.drop(1)))
+        val response = rpc("session/load", params)
         transport.syncEvents()
         response.optJSONArray("configOptions")?.let { config[id] = it }
         loaded.add(id)
