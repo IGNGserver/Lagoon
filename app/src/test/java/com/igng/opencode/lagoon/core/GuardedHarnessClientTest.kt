@@ -202,6 +202,9 @@ class GuardedHarnessClientTest {
     Long::class.javaPrimitiveType, Long::class.javaObjectType -> 1L
     Boolean::class.javaPrimitiveType, Boolean::class.javaObjectType -> false
     List::class.java -> emptyList<Any>()
+    Set::class.java -> emptySet<Any>()
+    Map::class.java -> emptyMap<Any, Any>()
+    ApiPage::class.java -> ApiPage<Session>(emptyList())
     Session::class.java -> Session("session", "/repo", "Title", 1)
     ServerWorkspace::class.java -> ServerWorkspace("workspace", "/repo", "Title", emptyList(), "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
     OpenCodeProjectInfo::class.java -> OpenCodeProjectInfo("project", "/repo", "Name", null, null, null, null, null, 1, 1, 1, null, emptyList())

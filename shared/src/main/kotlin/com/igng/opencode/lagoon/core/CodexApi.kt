@@ -38,10 +38,18 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
   // Changes to a thread's observed state invalidate older in-flight history snapshots.
   // Access these counters only while holding stateGate.
   private val stateRevisions = mutableMapOf<String, Long>()
+  private var stateSequence = 0L
   private fun bumpStateRevision(id: String) {
-    stateRevisions[id] = (stateRevisions[id] ?: 0L) + 1L
+    stateRevisions[id] = ++stateSequence
   }
   private val completedTurns = LinkedHashSet<String>()
+  // Called under stateGate for both a live completion and an exact terminal history record.
+  private fun rememberCompleted(id: String, turn: String): Boolean {
+    val added = completedTurns.add(turnKey(id, turn))
+    while (completedTurns.size > 512) completedTurns.remove(completedTurns.first())
+    return added
+  }
+  private val startedTurns = LinkedHashSet<String>()
   private fun turnKey(sessionId: String, turnId: String) = "$sessionId\u0000$turnId"
   private val requests = ConcurrentHashMap<String, PendingRequest>()
   private val projectAdmissions = ConcurrentHashMap<String, String>()
@@ -74,7 +82,6 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
   // A prompt has its own subscription lease, independent of whatever thread the UI selects.
   private val taskIds = mutableSetOf<String>()
   private val admissions = mutableSetOf<String>()
-  private val maxMonitoredThreads = 15 // Host supports at most 16 streams per connection; reserve one for foreground.
   private fun ensureCollector() {
     if (!collectorStarted.compareAndSet(false, true)) return
     // Start only after construction: a lazy Remote carrier can fail and release its owner synchronously.
@@ -113,7 +120,7 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
   override fun capabilities() = ApiCapabilities(
     actions = mapOf(SessionAction.RENAME to ActionEndpoint("RPC", "thread/name/set")),
     archive = ArchiveEndpoint(ActionEndpoint("RPC", "thread/archive")), documented = false,
-    deleteSession = supportsDelete(), fork = true
+    deleteSession = supportsDelete(), fork = true, fileSearch = false, fileReferences = false
   )
   private fun supportsDelete() = !transport.isClosed && transport.serverVersion == "0.167.2"
   override suspend fun discoverCapabilities(): ApiCapabilities {
@@ -138,46 +145,24 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
     return rpc("thread/list", params)
   }
   override suspend fun projects(): List<Project> {
-    ensureCollector()
-    val projects = mutableListOf<Project>()
-    var projectCursor: String? = null
-    val projectSeen = mutableSetOf<String>()
-    try {
-      do {
-        val params = JSONObject().put("limit", 100)
-        projectCursor?.let { params.put("cursor", it) }
-        val result = rpc("project/list", params)
-        projects += objects(result, "data").flatMap { project ->
-          val id = project.str("id")
-          project.arr("roots").objects().mapNotNull { root ->
-            val path = root.str("path"); if (id.isBlank() || !isAbsoluteCodexPath(path)) null
-            else Project(id, path, project.str("name").ifBlank { path.substringAfterLast('/') })
-          }
-        }
-        projectCursor = nextCursor(result)
-        if (projectCursor != null && !projectSeen.add(projectCursor!!)) throw ApiException(502, "Codex 项目分页游标重复")
-      } while (projectCursor != null)
-    } catch (error: ApiException) {
-      // The pinned Remote Host maps several upstream failures to CODEX_UPSTREAM_ERROR.
-      // Its published catalog contract deliberately falls back even on transient failures;
-      // subsequent thread/list is filtered by the Host's own workspace authority.
-      if (projects.isNotEmpty() || (error.status !in setOf(404, 501, -32601) && error.code !in setOf("METHOD_NOT_FOUND", "METHOD_NOT_ALLOWED", "CODEX_UPSTREAM_ERROR"))) throw error
-    }
-    if (projects.isNotEmpty()) return projects
-    // Exact observed cwd is a fallback. Never infer a common parent or grant access to it.
+    return projectsForDisplay(rootSessionsPage())
+  }
+
+  override suspend fun projectsForDisplay(firstPage: ApiPage<Session>): List<Project> {
     val output = LinkedHashMap<String, Project>()
-    for (archived in listOf(false, true)) {
-      var cursor: String? = null
-      val seen = mutableSetOf<String>()
-      do {
-        val page = listThreads(null, cursor, 100, archived)
-        objects(page, "data").forEach { raw ->
-          val cwd = raw.str("cwd")
-          if (isAbsoluteCodexPath(cwd)) output.putIfAbsent(cwd, Project("codex:cwd:$cwd", cwd, cwd.substringAfterLast('/').ifBlank { cwd }))
+    var page = firstPage
+    val seen = mutableSetOf<String>()
+    while (true) {
+      page.items.forEach { session ->
+        val cwd = session.directory
+        if (isAbsoluteCodexPath(cwd)) {
+          val name = cwd.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { cwd }
+          output.putIfAbsent(cwd, Project("codex:cwd:$cwd", cwd, name))
         }
-        cursor = nextCursor(page)
-        if (cursor != null && !seen.add(cursor!!)) throw ApiException(502, "Codex 线程分页游标重复")
-      } while (cursor != null)
+      }
+      val cursor = page.next ?: break
+      if (!seen.add(cursor)) throw ApiException(502, "Codex 线程分页游标重复")
+      page = rootSessionsPage(cursor = cursor)
     }
     return output.values.toList()
   }
@@ -201,14 +186,16 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
       else -> throw ApiException(400, "Codex 线程游标无效")
     }
     val boundedSize = size.coerceIn(1, 100)
+    val readStarted = synchronized(stateGate) { stateSequence }
     val result = listThreads(directory, serverCursor, boundedSize, archived)
-    val items = objects(result, "data").map { thread(it).copy(archived = archived) }.toMutableList()
+    val items = objects(result, "data").map { thread(it, readStarted).copy(archived = archived) }.toMutableList()
     val nextServer = nextCursor(result)
     var next = if (nextServer != null) "${if (archived) "archived" else "active"}:$nextServer"
       else if (!archived) "archived:" else null
     if (!archived && nextServer == null && items.size < boundedSize) {
+      val archiveReadStarted = synchronized(stateGate) { stateSequence }
       val archivedResult = listThreads(directory, null, boundedSize - items.size, true)
-      items += objects(archivedResult, "data").map { thread(it).copy(archived = true) }
+      items += objects(archivedResult, "data").map { thread(it, archiveReadStarted).copy(archived = true) }
       next = nextCursor(archivedResult)?.let { "archived:$it" }
     }
     items.forEach { sessions[it.id] = it }
@@ -216,17 +203,20 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
   }
   override suspend fun session(id: String): Session {
     ensureCollector()
+    val readStarted = synchronized(stateGate) { stateSequence }
     val value = rpc("thread/read", JSONObject().put("threadId", id).put("includeTurns", false)).optJSONObject("thread")
       ?: throw ApiException(502, "Codex 未返回线程")
-    return thread(value).also { sessions[it.id] = it }
+    if (value.str("id") != id) throw ApiException(502, "Codex 返回了错误的线程")
+    return thread(value, readStarted).also { sessions[it.id] = it }
   }
-  private fun thread(raw: JSONObject): Session {
+  private fun thread(raw: JSONObject, readStarted: Long = Long.MAX_VALUE): Session {
     val id = raw.str("id"); if (id.isBlank()) throw ApiException(502, "Codex 线程缺少 ID")
     val cwd = raw.str("cwd")
     val updated = codexTime(raw.optLong("updatedAt"))
     val created = codexTime(raw.optLong("createdAt"))
     val status = raw.optJSONObject("status")?.str("type").orEmpty()
     synchronized(stateGate) {
+      if ((stateRevisions[id] ?: 0L) > readStarted) return@synchronized
       if (status in setOf("active", "idle", "notLoaded")) bumpStateRevision(id)
       if (status == "active") {
         busy.add(id)
@@ -248,10 +238,7 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
       val previous = foregroundId
       val next = session?.id
       foregroundId = next
-      if (previous != null && previous != next && previous !in monitoredIds && previous !in taskIds && subscriptions.contains(previous)) {
-        transport.unsubscribe(previous)
-        subscriptions.remove(previous)
-      }
+      if (previous != null && previous != next) releaseUnownedSubscription(previous)
       if (next != null && subscriptions.add(next)) {
         try { transport.subscribe(next) } catch (error: Throwable) { subscriptions.remove(next); throw error }
       }
@@ -274,10 +261,25 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
   }
   private suspend fun releaseTaskLocked(sessionId: String) {
     taskIds.remove(sessionId)
-    if (sessionId != foregroundId && sessionId !in monitoredIds && subscriptions.contains(sessionId)) {
-      transport.unsubscribe(sessionId)
-      subscriptions.remove(sessionId)
+    releaseUnownedSubscription(sessionId)
+  }
+  private suspend fun releaseUnownedSubscription(sessionId: String) {
+    if (sessionId == foregroundId || sessionId in monitoredIds || sessionId in taskIds ||
+      sessionId in admissions || sessionId in busy) return
+    val wasLoaded = sessionId in loaded
+    if (wasLoaded || sessionId in subscriptions) {
+      try {
+        transport.releaseThread(sessionId, wasLoaded)
+      } catch (cancel: CancellationException) {
+        throw cancel
+      } catch (error: Exception) {
+        Diagnostics.warn("Codex", "无法释放已结束线程的订阅", error)
+      } finally {
+        // A later send must resume even when the acknowledgement was lost.
+        loaded.remove(sessionId)
+      }
     }
+    subscriptions.remove(sessionId)
   }
   private suspend fun finishTaskAdmission(sessionId: String, turnId: String?, releaseRejected: Boolean) = subscriptionMutex.withLock {
     admissions.remove(sessionId)
@@ -295,13 +297,24 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
   private fun releaseFinishedTask(sessionId: String) {
     scope.launch {
       subscriptionMutex.withLock {
-        if (sessionId !in admissions && sessionId in taskIds) releaseTaskLocked(sessionId)
+        if (sessionId !in admissions && sessionId !in busy) {
+          monitoredIds = monitoredIds - sessionId
+          releaseTaskLocked(sessionId)
+        }
       }
     }
   }
-  override suspend fun monitorCodexSessions(active: List<Session>, selectedId: () -> String?) = Unit
+  override suspend fun monitorCodexSessions(active: List<Session>, selectedId: () -> String?) {
+    subscriptionMutex.withLock {
+      val previous = monitoredIds
+      monitoredIds = active.asSequence().map { it.id }.filter { it in loaded && it != selectedId() }
+        .toSet()
+      (previous - monitoredIds).forEach { releaseUnownedSubscription(it) }
+    }
+  }
   override suspend fun messagesPage(id: String, cursor: String?, size: Int): ApiPage<Message> {
     ensureCollector()
+    val revision = synchronized(stateGate) { stateRevisions[id] }
     val params = JSONObject().put("threadId", id).put("limit", size.coerceIn(1, 100))
       .put("sortDirection", "desc").put("itemsView", "full")
     cursor?.let { params.put("cursor", it) }
@@ -310,10 +323,7 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
       val data = objects(response, "data")
       val turns = JSONArray()
       data.asReversed().forEach(turns::put)
-      if (cursor == null) {
-        val live = data.firstOrNull { it.str("status") == "inProgress" }?.str("id").orEmpty()
-        if (live.isNotBlank()) { active[id] = live; busy.add(id) }
-      }
+      if (cursor == null) observeHistoryHead(id, revision, data.firstOrNull())
       return ApiPage(nativeTurns(id, turns), nextCursor(response))
     } catch (error: ApiException) {
       if (cursor != null || error.status !in setOf(404, 501, -32601) && error.code !in setOf("METHOD_NOT_FOUND", "METHOD_NOT_ALLOWED")) throw error
@@ -322,13 +332,67 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
     val thread = value.optJSONObject("thread") ?: throw ApiException(502, "Codex 历史响应缺少线程")
     if (thread.str("id") != id) throw ApiException(502, "Codex 返回了错误的线程")
     val turns = thread.optJSONArray("turns") ?: throw ApiException(502, "Codex 历史响应缺少轮次")
-    val live = turns.objects().lastOrNull { it.str("status") == "inProgress" }?.str("id").orEmpty()
-    if (live.isNotBlank()) { active[id] = live; busy.add(id) }
-    else if (id !in eventBusy) { active.remove(id); busy.remove(id) }
+    observeHistoryHead(id, revision, turns.objects().lastOrNull())
     return ApiPage(nativeTurns(id, turns))
   }
+  private fun observeHistoryHead(id: String, revision: Long?, latest: JSONObject?, settledPrevious: String? = null) {
+    synchronized(stateGate) {
+      if (stateRevisions[id] != revision) return
+      val turn = latest?.str("id")?.takeIf(String::isNotBlank) ?: return
+      if (latest.str("status") == "inProgress" && turnKey(id, turn) !in completedTurns &&
+        (id !in eventBusy || active[id] == null || active[id] == turn || active[id] == settledPrevious)) {
+        if (active.put(id, turn) != turn) bumpStateRevision(id)
+        busy.add(id)
+      }
+    }
+  }
+
   override suspend fun inbox(id: String) = emptyList<Message>()
   override suspend fun activeSessions(): Set<String> = busy.toSet()
+  override suspend fun readActivity(tracked: Map<String, TaskState>): ActivityRead {
+    val settled = mutableMapOf<String, SettledTurn>()
+    for (task in tracked.values.filter { it.active && it.turnId != null }) {
+      val id = task.sessionId
+      val turn = task.turnId ?: continue
+      val revision = synchronized(stateGate) { stateRevisions[id] }
+      val history = try {
+        rpc("thread/turns/list", JSONObject().put("threadId", id).put("limit", 20)
+          .put("sortDirection", "desc").put("itemsView", "notLoaded"))
+      } catch (error: ApiException) {
+        if (error.status == -32601 || error.code == "METHOD_NOT_FOUND") break
+        if (error.status == 404) continue
+        throw error
+      }
+      val recent = objects(history, "data")
+      val latest = recent.firstOrNull()
+      // A newer running turn owns the activity row. A different terminal turn cannot settle
+      // our tracked turn, but its own matching record may still be on this metadata-only page.
+      val matched = recent.firstOrNull { it.str("id") == turn }
+      if (latest?.str("status") == "inProgress") {
+        val previous = turn.takeIf { matched?.str("status") in setOf("completed", "failed", "interrupted") }
+        observeHistoryHead(id, revision, latest, previous)
+        continue
+      }
+      val outcome = when (matched?.str("status")) {
+        "completed" -> "succeeded"
+        "failed" -> "failed"
+        "interrupted" -> "interrupted"
+        else -> continue
+      }
+      synchronized(stateGate) {
+        if (stateRevisions[id] == revision && (active[id] == null || active[id] == turn)) {
+          rememberCompleted(id, turn)
+          bumpStateRevision(id)
+          active.remove(id, turn)
+          busy.remove(id)
+          eventBusy.remove(id)
+          settled[id] = SettledTurn(turn, outcome)
+        }
+      }
+      if (id in settled) releaseFinishedTask(id)
+    }
+    return synchronized(stateGate) { ActivityRead(busy.toSet(), ActivityScope.OBSERVED, active.toMap(), settled) }
+  }
   override suspend fun shells(directory: String): List<ShellJob> = unsupported()
 
   override suspend fun createSession(directory: String, title: String, workspaceId: String?): Session {
@@ -376,10 +440,10 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
     return thread(response.optJSONObject("thread") ?: throw ApiException(502, "Codex 未返回分叉线程"))
       .also { sessions[it.id] = it; loaded.add(it.id) }
   }
-  override suspend fun abort(session: Session) {
-    val turn = active[session.id] ?: throw ApiException(409, "当前没有已确认的运行轮次，请刷新会话")
+  override suspend fun abort(session: Session): StopResult {
+    val turn = active[session.id] ?: return StopResult.NOT_INTERRUPTED
     rpc("turn/interrupt", JSONObject().put("threadId", session.id).put("turnId", turn))
-    // turn/completed, not the interrupt acknowledgement, settles the running state.
+    return StopResult.REQUESTED
   }
   override suspend fun compact(session: Session): Unit = unsupported()
   override suspend fun revert(session: Session, messageId: String): Unit = unsupported()
@@ -943,21 +1007,26 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
     }
     return when (method) {
       "turn/started" -> {
-        if (sessionId.isNotBlank() && turnId.isNotBlank()) synchronized(stateGate) {
+        if (sessionId.isBlank() || turnId.isBlank()) return emptyList()
+        val started = synchronized(stateGate) {
+          val key = turnKey(sessionId, turnId)
+          if (key in completedTurns || !startedTurns.add(key)) return@synchronized false
+          while (startedTurns.size > 512) startedTurns.remove(startedTurns.first())
           bumpStateRevision(sessionId)
-          if (turnKey(sessionId, turnId) !in completedTurns) { active[sessionId] = turnId; busy.add(sessionId); eventBusy.add(sessionId) }
+          active[sessionId] = turnId; busy.add(sessionId); eventBusy.add(sessionId)
+          true
         }
-        listOf(event("session.execution.started"), event("session.status", JSONObject().put("status", JSONObject().put("type", "busy"))))
+        if (!started) return emptyList()
+        listOf(event("session.execution.started", JSONObject().put("turnID", turnId)),
+          event("session.status", JSONObject().put("status", JSONObject().put("type", "busy"))))
       }
       "turn/completed" -> {
+        if (sessionId.isBlank() || turnId.isBlank()) return emptyList()
         val applies = synchronized(stateGate) {
-          if (sessionId.isNotBlank()) bumpStateRevision(sessionId)
-          if (sessionId.isNotBlank() && turnId.isNotBlank()) {
-            completedTurns.add(turnKey(sessionId, turnId))
-            while (completedTurns.size > 512) completedTurns.remove(completedTurns.first())
-          }
+          if (!rememberCompleted(sessionId, turnId)) return@synchronized false
+          bumpStateRevision(sessionId)
           val current = active[sessionId]
-          if (current == turnId && turnId.isNotBlank()) {
+          if (current == turnId) {
             active.remove(sessionId); busy.remove(sessionId); eventBusy.remove(sessionId); true
           } else current == null && sessionId !in eventBusy
         }
@@ -967,7 +1036,7 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
         if (type == null) listOf(event("session.transcript.invalidate"))
         else {
           releaseFinishedTask(sessionId)
-          listOf(event(type), event("session.status", JSONObject().put("status", JSONObject().put("type", "idle"))))
+          listOf(event(type, JSONObject().put("turnID", turnId)))
         }
       }
       "thread/closed" -> { loaded.remove(sessionId); emptyList() }
@@ -984,16 +1053,18 @@ class CodexApi(private val transport: CodexTransport) : HarnessClient {
       }
       "thread/status/changed" -> {
         when (params.obj("status").str("type")) {
-          "idle", "notLoaded" -> {
+          "idle" -> {
+            if (active.containsKey(sessionId)) return emptyList()
             synchronized(stateGate) { bumpStateRevision(sessionId); active.remove(sessionId); busy.remove(sessionId); eventBusy.remove(sessionId) }
             releaseFinishedTask(sessionId)
             val expired = requests.entries.filter { it.value.sessionId == sessionId }
             expired.forEach { requests.remove(it.key, it.value) }
             expired.map { entry -> event(if (isQuestionMethod(entry.value.method)) "form.cancelled" else "permission.replied", JSONObject().put("id", entry.key).put("requestID", entry.key)) } +
-              event("session.status", JSONObject().put("status", JSONObject().put("type", "idle")))
+              event("session.status", JSONObject().put("status", JSONObject().put("type", "idle")).put("unverified", true))
           }
+          "notLoaded" -> { loaded.remove(sessionId); emptyList() }
           "active" -> { if (sessionId.isNotBlank()) synchronized(stateGate) { bumpStateRevision(sessionId); busy.add(sessionId); eventBusy.add(sessionId) }; listOf(event("session.status", JSONObject().put("status", JSONObject().put("type", "busy")))) }
-          "systemError" -> listOf(event("session.error", JSONObject().put("error", "Codex 线程状态异常，请重新连接核对")))
+          "systemError" -> listOf(event("session.error", JSONObject().put("error", "Codex 线程状态异常，请重新连接核对").put("unverified", true)))
           else -> emptyList()
         }
       }

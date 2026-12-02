@@ -10,7 +10,9 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
@@ -88,6 +90,9 @@ class DshQuestionIntegrationTest {
     private val sessionRows = AtomicReference("[]")
     private val sessionProjections = ConcurrentHashMap<String, String>()
     private val scriptedProjections = ConcurrentLinkedQueue<String>()
+    private val rawProjection = AtomicReference<String?>(null)
+    private val projectionReadSeq = AtomicLong(0)
+    private val controlBaseline = AtomicReference("{}")
     val physicalClosed = CompletableDeferred<Unit>()
     private val publications = Channel<ServerEvent>(Channel.UNLIMITED)
     private val muxFrames = Channel<MuxFrame>(Channel.UNLIMITED)
@@ -95,6 +100,7 @@ class DshQuestionIntegrationTest {
     private var collector: Job? = null
     private var barrier = 0
     @Volatile private var eventsStream: Stream? = null
+    @Volatile private var controlStream: Stream? = null
     @Volatile var resultStatus = 200
     @Volatile var projectionAfterResult: String? = null
     @Volatile var projectionAfterAnswer: String? = null
@@ -130,6 +136,11 @@ class DshQuestionIntegrationTest {
                   eventsStream = stream
                   stream.send(JSONObject().put("type", "ready").put("clientId", "question-client"))
                 }
+                "session/control" -> {
+                  controlStream = stream
+                  stream.send(JSONObject().put("type", "baseline")
+                    .put("value", JSONObject().put("projections", JSONObject(controlBaseline.get()))))
+                }
                 "userQuestions/attachWait" -> stream.send(JSONObject().put("remainingMs", remainingMs))
               }
             }
@@ -150,12 +161,16 @@ class DshQuestionIntegrationTest {
             "session/list" -> envelope(JSONObject().put("items", JSONArray(sessionRows.get())))
             "session/projections" -> {
               val sessionId = rpc.args.getJSONObject("request").getString("sessionId")
+              rawProjection.getAndSet(null)?.let { raw ->
+                return envelope(raw.takeUnless { it == "null" }?.let { JSONObject(it) })
+              }
               val value = scriptedProjections.poll() ?: sessionProjections[sessionId] ?: projection.get()
+              val seq = projectionReadSeq.incrementAndGet()
               if (holdNextProjection.compareAndSet(true, false)) {
                 projectionEntered.countDown()
                 check(projectionRelease.await(10, TimeUnit.SECONDS)) { "Test did not release the projection response" }
               }
-              envelope(JSONObject().put("kind", "sequenced").put("asOfSeq", 1).put("values", JSONObject(value)))
+              envelope(JSONObject().put("kind", "sequenced").put("asOfSeq", seq).put("values", JSONObject(value)))
             }
             "\$events/result" -> {
               projectionAfterResult?.let(projection::set)
@@ -184,6 +199,27 @@ class DshQuestionIntegrationTest {
     fun project(value: JSONObject) { projection.set(value.toString()) }
     fun project(sessionId: String, value: JSONObject) { sessionProjections[sessionId] = value.toString() }
     fun projectSequence(vararg responses: JSONObject) { responses.forEach { scriptedProjections.add(it.toString()) } }
+
+    fun returnProjection(value: JSONObject?) { rawProjection.set(value?.toString() ?: "null") }
+    fun baseline(sessionId: String, seq: Long, values: JSONObject) {
+      controlBaseline.set(JSONObject().put(sessionId, JSONObject().put("asOfSeq", seq).put("values", values)).toString())
+    }
+
+    fun controlUpdate(sessionId: String, seq: Long, changes: JSONObject) {
+      val entries = JSONArray()
+      for (key in changes.keys()) entries.put(JSONObject().put("key", key).put("val", changes.get(key)))
+      requireNotNull(controlStream).send(JSONObject().put("type", "projection")
+        .put("sessionId", sessionId).put("seq", seq).put("changes", entries))
+    }
+
+    fun legacyControlUpdate(sessionId: String, seq: Long, key: String, value: JSONObject) {
+      requireNotNull(controlStream).send(JSONObject().put("type", "projection")
+        .put("sessionId", sessionId).put("seq", seq).put("key", key).put("value", value))
+    }
+
+    fun disconnectControlCarrier() {
+      check(requireNotNull(controlStream).socket.close(1012, "fixture restart"))
+    }
     fun listSessions(vararg ids: String) {
       sessionRows.set(JSONArray().apply {
         ids.forEachIndexed { index, id -> put(JSONObject().put("sessionId", id).put("updatedAt", index + 1)
@@ -448,30 +484,113 @@ class DshQuestionIntegrationTest {
     } finally { f.close() }
   }
 
-  @Test fun directoryFormsHydrateQuestionsAcrossListedIdleSessions() = runBlocking {
+  @Test fun controlRecoversQuestionsAmongHundredsOfIdleSessionsAndRejectsLateColdRead() = runBlocking {
     val f = Fixture(this)
     try {
-      f.project("session-a", values(continued = true))
-      f.project("session-b", values())
-      f.listSessions("session-a", "session-b")
+      f.project("session-a", values(continued = true, queuedMain = true))
+      f.baseline("session-a", 50, values(continued = true))
+      f.listSessions("session-a", "cold-selected", *(1..300).map { "history-$it" }.toTypedArray())
       f.start()
       val listed = f.client.rootSessionsPage("/repo", cursor = null, size = 20)
-      assertEquals(setOf("session-a", "session-b"), listed.items.map { it.id }.toSet())
+      assertEquals(20, listed.items.size)
       // No per-session composerContext or selected-session presentation was requested.
       assertTrue(f.calls.none { it.endpoint == "session/projections" })
-      val forms = f.client.forms("/repo")
+      val recovery = f.client.recoverQuestions(setOf("cold-selected"))
+      val forms = recovery.questions
+      assertEquals(setOf("cold-selected", "session-a"), recovery.verifiedSessionIds)
       assertEquals(1, forms.size)
       assertEquals("session-a", forms.single().sessionId)
       assertEquals("/repo", forms.single().directory)
       assertTrue(forms.single().presentation!!.continued)
       assertTrue(f.opens.none { it.endpoint == "userQuestions/attachWait" })
       assertTrue(f.calls.none { it.endpoint == "\$events/result" || it.endpoint == "userQuestions/answer" })
-      val reads = f.calls.filter { it.endpoint == "session/projections" }
-      assertEquals(setOf("session-a", "session-b"), reads.map {
+      assertEquals(listOf("cold-selected"), f.calls.filter { it.endpoint == "session/projections" }.map {
         it.args.getJSONObject("request").getString("sessionId")
-      }.toSet())
-      assertEquals(1, reads.count { it.args.getJSONObject("request").getString("sessionId") == "session-a" })
-      assertEquals(1, reads.count { it.args.getJSONObject("request").getString("sessionId") == "session-b" })
+      })
+
+      f.holdNextProjection.set(true)
+      val oldRead = async(Dispatchers.IO) { f.client.composerContext("session-a") }
+      assertTrue(f.projectionEntered.await(10, TimeUnit.SECONDS))
+      f.controlUpdate("session-a", 51, values())
+      f.event { it.type == "form.cancelled" && it.properties.optString("sessionID") == "session-a" }
+      f.projectionRelease.countDown()
+      assertTrue(oldRead.await().inbox.isEmpty())
+      assertTrue(f.client.recoverQuestions(emptySet()).questions.isEmpty())
+      assertEquals(1, f.opens.count { it.endpoint == "session/control" })
+      assertEquals(2, f.calls.count { it.endpoint == "session/projections" })
+
+      f.baseline("session-a", 52, values(continued = true))
+      f.disconnectControlCarrier()
+      val restored = f.form("form.created") { it.sessionId == "session-a" && it.presentation?.continued == true }
+      assertEquals(forms.single().id, restored.id)
+      assertEquals(2, f.opens.count { it.endpoint == "session/control" })
+      assertEquals(2, f.calls.count { it.endpoint == "session/projections" })
+    } finally { f.close() }
+  }
+
+  @Test fun legacySingleKeyControlAndUntaggedReadsShareTheHostWatermark() = runBlocking {
+    val f = Fixture(this)
+    try {
+      f.baseline("legacy", 10, values(continued = true))
+      f.start()
+      assertEquals("legacy", f.client.recoverQuestions(setOf("legacy")).questions.single().sessionId)
+      val settled = values().getJSONObject("userQuestions")
+      f.legacyControlUpdate("legacy", 11, "userQuestions", settled)
+      f.event { it.type == "form.cancelled" && it.properties.optString("sessionID") == "legacy" }
+      f.returnProjection(JSONObject().put("asOfSeq", 10).put("values", values(continued = true)))
+      f.client.composerContext("legacy")
+      assertTrue(f.client.recoverQuestions(setOf("legacy")).questions.isEmpty())
+      f.returnProjection(JSONObject().put("asOfSeq", 12).put("values", values(continued = true)))
+      f.client.composerContext("legacy")
+      assertEquals("legacy", f.client.recoverQuestions(setOf("legacy")).questions.single().sessionId)
+    } finally { f.close() }
+  }
+
+  @Test fun migrationHintsAloneCannotOfferAContinuedAnswer() = runBlocking {
+    val f = Fixture(this)
+    try {
+      f.start()
+      f.returnProjection(JSONObject().put("kind", "migration-required").put("values", values(continued = true)))
+      val recovered = f.client.recoverQuestions(setOf("cold"))
+      assertTrue(recovered.verifiedSessionIds.isEmpty())
+      assertTrue(recovered.questions.isEmpty())
+      assertTrue(f.calls.none { it.endpoint == "userQuestions/answer" })
+    } finally { f.close() }
+  }
+
+  @Test fun oneMalformedColdReadPreservesRecoveryFromOtherSessions() = runBlocking {
+    val f = Fixture(this)
+    try {
+      f.project("cold-ok", values(continued = true))
+      f.start()
+      f.returnProjection(JSONObject().put("kind", "sequenced").put("asOfSeq", 1))
+      val recovered = f.client.recoverQuestions(linkedSetOf("cold-bad", "cold-ok"))
+      assertEquals(setOf("cold-ok"), recovered.verifiedSessionIds)
+      assertEquals("cold-ok", recovered.questions.single().sessionId)
+    } finally { f.close() }
+  }
+
+  @Test fun coldMigrationHintsPreserveNewerQuestionsAndOnlyConfirmedAbsenceSettlesThem() = runBlocking {
+    val f = Fixture(this)
+    try {
+      f.project("cold", values(continued = true))
+      f.listSessions("cold")
+      f.start()
+      f.client.rootSessionsPage("/repo", cursor = null, size = 20)
+      val first = f.client.recoverQuestions(setOf("cold"))
+      assertEquals(setOf("cold"), first.verifiedSessionIds)
+      assertEquals("cold", first.questions.single().sessionId)
+
+      f.returnProjection(JSONObject().put("kind", "migration-required").put("values", values()))
+      val cached = f.client.recoverQuestions(setOf("cold"))
+      assertTrue(cached.verifiedSessionIds.isEmpty())
+      assertEquals(first.questions, cached.questions)
+
+      f.returnProjection(null)
+      val absent = f.client.recoverQuestions(setOf("cold"))
+      assertEquals(setOf("cold"), absent.verifiedSessionIds)
+      assertTrue(absent.questions.isEmpty())
+      assertEquals(3, f.calls.count { it.endpoint == "session/projections" })
     } finally { f.close() }
   }
 

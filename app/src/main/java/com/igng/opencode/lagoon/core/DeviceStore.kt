@@ -171,7 +171,7 @@ class DeviceStore internal constructor(
   @Synchronized fun pinHostKeyIfUnchanged(expected: SshHostConfig, key: PresentedSshHostKey): Boolean {
     val current = readStrict()
     val device = current.firstOrNull { it.id == expected.id } ?: return false
-    if (device.host != expected.host || device.port != expected.port ||
+    if (!device.enabled || device.transportKey != expected.transportKey ||
       device.hostKeyType != expected.hostKeyType || device.hostKeyFingerprint != expected.hostKeyFingerprint
     ) return false
     val updated = device.copyEndpoint(hostKeyType = key.type, hostKeyFingerprint = key.fingerprint)

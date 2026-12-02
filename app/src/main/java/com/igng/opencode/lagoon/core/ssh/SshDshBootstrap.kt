@@ -80,6 +80,7 @@ internal class SshDshBootstrap(
   private fun shell(script: String): String = script.trimIndent().replace('§', '$') + "\n"
 
   private fun prelude(): String = buildString {
+    appendLine(SshExecutableSearch.prologue)
     appendLine("umask 077")
     appendLine("LC_ALL=C; export LC_ALL")
     appendLine("D=\"\$HOME/.lagoon-ssh-dsh\"")
@@ -104,8 +105,7 @@ internal class SshDshBootstrap(
         fi
       }
       # Classify one managed path into §KIND: absent, ours, or other (symlink / foreign owner).
-      # A path we own is tightened to 0600/0700 in place: umask 002 machines otherwise make our own
-      # record look foreign to the next launch.
+      # Observation is read-only, including when inspecting a dsh-Go record.
       _kind() {
         KIND=absent
         [ -e "§1" ] || [ -L "§1" ] || return 0
@@ -115,7 +115,6 @@ internal class SshDshBootstrap(
         OWN=§(stat -c '%u' "§1" 2>/dev/null) || OWN=§(stat -f '%u' "§1" 2>/dev/null) || return 0
         [ "§OWN" = "§(id -u)" ] || return 0
         KIND=ours
-        case "§2" in dir) chmod 700 "§1" 2>/dev/null;; file) chmod 600 "§1" 2>/dev/null;; esac
         return 0
       }
       # 0 = verified live candidate, 1 = absent/stale (safe to replace), 2 = untouchable.
@@ -220,48 +219,103 @@ internal class SshDshBootstrap(
         [ "§KIND" = ours ] || return 0
         P=§(head -c 64 "§D/web.pid" 2>/dev/null) || return 0
         case "§P" in ''|*[!0-9]*) return 0;; esac
+        [ "§{#P}" -le 10 ] && [ "§P" -gt 1 ] 2>/dev/null || return 0
         kill -0 "§P" 2>/dev/null || return 0
         B=§(head -c 512 "§D/web.st" 2>/dev/null) || return 0
         A=§(_st "§P") || return 0
         A=§(printf '%s\n' "§A" | awk '{§1=§1; print}')
         B=§(printf '%s\n' "§B" | awk '{§1=§1; print}')
         [ -n "§A" ] && [ "§A" = "§B" ] || return 0
+        _kind "§D/web.boot" file
+        [ "§KIND" != other ] || return 0
+        if [ "§KIND" = ours ]; then
+          BOOT=§(head -c 128 /proc/sys/kernel/random/boot_id 2>/dev/null) || return 0
+          [ -n "§BOOT" ] && [ "§BOOT" = "§(head -c 128 "§D/web.boot" 2>/dev/null)" ] || return 0
+        fi
         KIDS=§(_children "§P")
         kill "§P" §KIDS 2>/dev/null || return 0
         i=0
         while kill -0 "§P" 2>/dev/null && [ "§i" -lt 50 ]; do sleep 0.1; i=§((i+1)); done
-        kill -0 "§P" 2>/dev/null && kill -9 "§P" 2>/dev/null
+        A=§(_st "§P" | awk '{§1=§1; print}')
+        [ "§A" = "§B" ] && kill -9 "§P" 2>/dev/null
         return 0
       }
-      # One exclusive-create file holds both the lock and the owner pid. `set -C` (O_EXCL) is the
-      # atomic primitive every POSIX shell and filesystem provides; directory creation is not
-      # reliably atomic on every filesystem this runs on (a sandboxed or network mount can report
-      # success to two racing creators), and an advisory flock needs an interpreter.
+      _lock_id() {
+        stat -c '%d:%i' "§1" 2>/dev/null || stat -f '%d:%i' "§1" 2>/dev/null
+      }
+      _same_lock() {
+        [ -n "§1" ] && [ "§(_lock_id "§LOCK")" = "§1" ] &&
+          [ "§(head -c 64 "§LOCK" 2>/dev/null)" = "§2" ]
+      }
+      _unlock() {
+        if _same_lock "§MY_LOCK" "§§"; then rm -f "§LOCK" 2>/dev/null; fi
+      }
+      # The stable guard inode serializes acquisition, reaping, and release. The OS releases its
+      # file-description lock even when the bootstrap is killed. Keep the PID marker readable by
+      # earlier clients and record its inode and process generation separately in the guard.
       _lock() {
         LOCK="§D/.bootstrap.lock"
+        GUARD="§D/.bootstrap.guard"
+        _kind "§GUARD" file
+        [ "§KIND" != other ] || { printf 'LAGOON unusable\n'; return 1; }
+        if command -v flock >/dev/null 2>&1; then
+          _try_guard() { flock -n 9; }
+        elif command -v perl >/dev/null 2>&1; then
+          _try_guard() {
+            perl -MFcntl=:flock -e 'open(my §fh, ">&", 9) or exit 1; exit(flock(§fh, LOCK_EX | LOCK_NB) ? 0 : 1)'
+          }
+        else
+          _existing
+          case "§?" in 0) exit 0;; 2) printf 'LAGOON unusable\n'; return 1;; esac
+          printf 'LAGOON nolock\n'; return 1
+        fi
+        exec 9>>"§GUARD"
         TICKS=${startTimeoutSeconds.coerceIn(5, 600) * 10}
-        # A directory lock left by an older build cannot be taken by `>`, and nothing protects it
-        # any more: drop it before competing.
-        [ -d "§LOCK" ] && rmdir "§LOCK" 2>/dev/null
-        i=0
+        WAIT_TICKS=0
+        until _try_guard; do
+          WAIT_TICKS=§((WAIT_TICKS+1))
+          [ "§WAIT_TICKS" -le "§TICKS" ] || { printf 'LAGOON lockbusy\n'; return 1; }
+          sleep 0.1
+        done
+        chmod 600 "§GUARD" || { printf 'LAGOON unusable\n'; return 1; }
+        MY_STAMP=§(_st "§§")
+        [ -n "§MY_STAMP" ] || { printf 'LAGOON lockbusy\n'; return 1; }
         while :; do
-          if ( set -o noclobber; printf '%s' "§§" > "§LOCK" ) 2>/dev/null; then
-            trap 'rm -f "§LOCK" 2>/dev/null' EXIT
+          _kind "§LOCK" file
+          if [ "§KIND" = absent ] && ( set -C; printf '%s' "§§" > "§LOCK" ) 2>/dev/null; then
+            MY_LOCK=§(_lock_id "§LOCK")
+            trap '_unlock' 0
+            [ -n "§MY_LOCK" ] && printf '%s\n%s\n' "§MY_LOCK" "§MY_STAMP" > "§GUARD" ||
+              { printf 'LAGOON metadata\n'; return 1; }
             return 0
           fi
-          i=§((i+1))
-          if [ "§i" -gt "§TICKS" ]; then printf 'LAGOON lockbusy\n'; return 1; fi
-          OWNER=§(head -c 32 "§LOCK" 2>/dev/null)
+          WAIT_TICKS=§((WAIT_TICKS+1))
+          [ "§WAIT_TICKS" -le "§TICKS" ] || { printf 'LAGOON lockbusy\n'; return 1; }
+          [ "§KIND" = ours ] || { sleep 0.1; continue; }
+          OWNER_LOCK=§(_lock_id "§LOCK")
+          OWNER=§(head -c 64 "§LOCK" 2>/dev/null)
           case "§OWNER" in
             ''|*[!0-9]*) ;;
-            *) if ! kill -0 "§OWNER" 2>/dev/null; then rm -f "§LOCK" 2>/dev/null; continue; fi;;
+            *)
+              if [ "§{#OWNER}" -le 10 ] && [ "§OWNER" -gt 1 ] 2>/dev/null; then
+                LIVE_STAMP=§(_st "§OWNER")
+                DEAD=0
+                if [ -z "§LIVE_STAMP" ] && ! kill -0 "§OWNER" 2>/dev/null; then
+                  DEAD=1
+                elif [ -n "§LIVE_STAMP" ]; then
+                  {
+                    IFS= read -r LAST_LOCK
+                    IFS= read -r LAST_STAMP
+                  } < "§GUARD"
+                  if [ "§LAST_LOCK" = "§OWNER_LOCK" ] && [ -n "§LAST_STAMP" ] &&
+                    [ "§LAST_STAMP" != "§LIVE_STAMP" ]; then DEAD=1; fi
+                fi
+                if [ "§DEAD" = 1 ] && _same_lock "§OWNER_LOCK" "§OWNER"; then
+                  rm -f "§LOCK" 2>/dev/null && continue
+                fi
+              fi
+              ;;
           esac
-          # An old client left the file without an owner; replace it once it looks abandoned.
-          if [ "§i" -eq 30 ]; then
-            NOW=§(date +%s 2>/dev/null || echo 0)
-            MT=§(stat -c %Y "§LOCK" 2>/dev/null || stat -f %m "§LOCK" 2>/dev/null || echo "§NOW")
-            [ "§((NOW - MT))" -gt 90 ] && rm -f "§LOCK" 2>/dev/null
-          fi
           sleep 0.1
         done
       }
@@ -295,7 +349,6 @@ internal class SshDshBootstrap(
   }
 
   private fun dshSearch(required: Boolean): String = buildString {
-    appendLine(SshExecutableSearch.prologue)
     if (required) appendLine("if ! command -v dsh >/dev/null 2>&1; then printf 'LAGOON nodsh\\n'; exit 127; fi")
     appendLine("if command -v dsh >/dev/null 2>&1; then printf 'LAGOON dsh %s\\n' \"\$(command -v dsh)\"; fi")
   }
@@ -318,18 +371,15 @@ internal class SshDshBootstrap(
       [ "§KIND" = ours ] || mkdir -m 700 "§D" 2>/dev/null || true
       _kind "§D" dir
       [ "§KIND" = ours ] || { printf 'LAGOON nodir\n'; exit 70; }
+      chmod 700 "§D" || { printf 'LAGOON unusable\n'; exit 70; }
       _lock || exit 73
       _existing; STATE=§?
       if [ "§STATE" -eq 0 ]; then exit 0; fi
       if [ "§STATE" -eq 2 ]; then printf 'LAGOON unusable\n'; exit 70; fi
-      # Stale record: replace it, but first stop only the generation we can prove we started.
-      _stop_ours
-      # A racing client may have finished while this one waited. Reusing its record here keeps a
-      # lost lock race harmless instead of truncating a live instance's log and metadata.
-      sleep 0.2
-      _existing; RACE=§?
-      if [ "§RACE" -eq 0 ]; then exit 0; fi
-      if [ "§RACE" -eq 2 ]; then printf 'LAGOON unusable\n'; exit 70; fi
+      for NAME in pid st boot ver cmd cwd log; do
+        _kind "§D/web.§NAME" file
+        [ "§KIND" != other ] || { printf 'LAGOON unusable\n'; exit 70; }
+      done
     """))
     append(dshSearch(required = command == DEFAULT_DSH_LAUNCH_COMMAND))
     val cwd = workingDirectory?.trim()
@@ -337,17 +387,20 @@ internal class SshDshBootstrap(
       appendLine("cd ${SshShell.remotePathExpr(cwd)} || { printf 'LAGOON nocwd\\n'; exit 71; }")
     }
     append(shell("""
+      # Validate the new binary and cwd before stopping a usable previous generation.
+      _stop_ours
       # Only our own stale metadata can be replaced; legacy files are never written or removed.
-      rm -f "§D/web.pid" "§D/web.st" "§D/web.boot" "§D/web.ver"
-      printf '%s' "§REQUEST_COMMAND" > "§D/web.cmd"
-      printf '%s' "§REQUEST_CWD" > "§D/web.cwd"
-      : > "§D/web.log"
+      rm -f "§D/web.pid" "§D/web.st" "§D/web.boot" "§D/web.ver" "§D/web.cmd" "§D/web.cwd" "§D/web.log" ||
+        { printf 'LAGOON metadata\n'; exit 1; }
+      printf '%s' "§REQUEST_COMMAND" > "§D/web.cmd" &&
+        printf '%s' "§REQUEST_CWD" > "§D/web.cwd" &&
+        : > "§D/web.log" || { printf 'LAGOON metadata\n'; exit 1; }
       NO_COLOR=1; export NO_COLOR
       N=''; if command -v nohup >/dev/null 2>&1; then N=nohup; fi
     """))
     val launch = "$command --host 127.0.0.1 --port 0 --no-open"
     appendLine("LAUNCH=${SshShell.quote(launch)}")
-    appendLine("\$N sh -c 'eval \"\$1\" >>\"\$D/web.log\" 2>&1 & echo \$! >\"\$D/web.pid\"; wait' sh \"\$LAUNCH\" >/dev/null 2>&1 &")
+    appendLine("\$N sh -c 'eval \"\$1\" >>\"\$D/web.log\" 2>&1 & echo \$! >\"\$D/web.pid\"; wait' sh \"\$LAUNCH\" 9>&- >/dev/null 2>&1 &")
     append(shell("""
       i=0
       while [ ! -s "§D/web.pid" ] && [ "§i" -lt 20 ]; do sleep 0.1; i=§((i+1)); done
@@ -381,6 +434,7 @@ internal class SshDshBootstrap(
           tail -n 20 "§D/web.log" 2>/dev/null | sed 's/^/LAGOON log /'
           exit 1
         fi
+        if [ "§((i % 30))" -eq 0 ] && _same_lock "§MY_LOCK" "§§"; then touch "§LOCK" 2>/dev/null; fi
         sleep 1; i=§((i+1))
       done
       printf 'LAGOON timeout\n'
@@ -418,6 +472,7 @@ internal class SshDshBootstrap(
     var timedOut = false
     var unusable = false
     var lockBusy = false
+    var noLockTool = false
     var metadataError = false
     var noDirectory = false
     var reused = false
@@ -441,12 +496,17 @@ internal class SshDshBootstrap(
         "timeout" -> timedOut = true
         "unusable" -> unusable = true
         "lockbusy" -> lockBusy = true
+        "nolock" -> noLockTool = true
         "metadata" -> metadataError = true
         "nodir" -> noDirectory = true
         "log" -> log += value
       }
     }
     if (unusable) throw unusableStateFailure()
+    if (noLockTool) throw SshFailure(
+      SshFailureKind.DSH_START, "远端缺少 DSH 启动所需的锁工具",
+      "请让 SSH 登录环境可以使用 flock 或 Perl。", retryable = false
+    )
     if (lockBusy) throw SshFailure(
       SshFailureKind.DSH_START, "另一台设备正在启动这台电脑上的 DSH",
       "请稍后重试；若一直出现，请检查电脑上的 ~/.lagoon-ssh-dsh/.bootstrap.lock。", retryable = true

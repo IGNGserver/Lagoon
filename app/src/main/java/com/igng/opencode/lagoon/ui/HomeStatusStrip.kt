@@ -52,6 +52,7 @@ internal sealed interface HomeStatusAction {
   data object Reload : HomeStatusAction
   data object ManageDevices : HomeStatusAction
   data class StartOpenCodeService(val profileId: String) : HomeStatusAction
+  data class RefreshOpenCodeService(val profileId: String) : HomeStatusAction
   data class TrustHostKey(val deviceId: String, val failure: SshFailure) : HomeStatusAction
   data class UnlockSshKey(val deviceId: String, val failure: SshFailure) : HomeStatusAction
   data class OpenDevice(val deviceId: String) : HomeStatusAction
@@ -86,7 +87,8 @@ internal fun HomeStatusStrip(
     HomeStatusAction.Retry -> ({ controller.retryNow() })
     HomeStatusAction.Reload -> ({ controller.reload() })
     HomeStatusAction.ManageDevices -> onManageDevices
-    is HomeStatusAction.StartOpenCodeService -> ({ controller.restartOpenCodeService(it.profileId) })
+    is HomeStatusAction.StartOpenCodeService -> ({ controller.startOpenCodeService(it.profileId) })
+    is HomeStatusAction.RefreshOpenCodeService -> ({ controller.refreshOpenCodeService(it.profileId) })
     is HomeStatusAction.TrustHostKey -> ({ onSshAction(it.deviceId, it.failure) })
     is HomeStatusAction.UnlockSshKey -> ({ onSshAction(it.deviceId, it.failure) })
     is HomeStatusAction.OpenDevice -> ({ onOpenDevice(it.deviceId) })
@@ -265,6 +267,12 @@ private fun transportFailureNotice(
   val prefix = if (aggregate) "${profile.name} · " else ""
   val openCodeServiceDown = profile.protocol == HarnessProtocol.OPENCODE_NATIVE &&
     (line.startsWith(OPENCODE_SERVICE_DOWN_PREFIX) || line.startsWith(OPENCODE_SERVICE_UNRESPONSIVE_PREFIX))
+  if (openCodeServiceDown && profile.sshServicePath != null) return HomeStatusNotice(
+    message = prefix + "请在设备上启动此 OpenCode 实例，再刷新连接",
+    type = MiuixToastType.ERROR,
+    actionLabel = "刷新连接",
+    action = HomeStatusAction.RefreshOpenCodeService(profile.id)
+  )
   if (openCodeServiceDown) return HomeStatusNotice(
     message = prefix + "OpenCode 服务未运行（注册可能已过期）",
     type = MiuixToastType.ERROR,

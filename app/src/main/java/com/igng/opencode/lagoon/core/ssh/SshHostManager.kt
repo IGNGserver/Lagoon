@@ -111,11 +111,15 @@ internal class SshHostManager(
     val device = store.findDevice(deviceId)
       ?: throw SshFailure(SshFailureKind.OTHER, "SSH 设备配置已删除", retryable = false)
     val harness = device.harnesses.firstOrNull { it.id == profile.id }
+      ?: throw SshFailure(SshFailureKind.OTHER, "SSH Harness 已移除", retryable = false)
+    if (!device.enabled || !harness.enabled) {
+      throw SshFailure(SshFailureKind.OTHER, "SSH 设备或 Harness 已停用", retryable = false)
+    }
     // Typed, not IllegalArgumentException: callers (overview/notification) only recognize SshFailure.
-    if (profile.url != device.profileUrl() || profile.username != device.user) {
+    if (!profile.sameRoute(harness.toProfile(device)) || profile.username != device.user) {
       throw SshFailure(SshFailureKind.OTHER, "SSH 保存配置已变化，请重新保存设备", retryable = false)
     }
-    val dshCfg = (harness?.config as? HarnessConfig.Dsh) ?: profile.dshConfig
+    val dshCfg = (harness.config as? HarnessConfig.Dsh) ?: HarnessConfig.Dsh()
     val config = device.toHostConfig(dshCfg)
     val secrets = store.secrets(device.id)
 
@@ -351,7 +355,8 @@ internal class SshHostManager(
     secrets: SshSecrets,
     onStatus: (SshLinkStatus) -> Unit,
     protocol: HarnessProtocol = HarnessProtocol.DSH,
-    registrationPath: String? = null
+    registrationPath: String? = null,
+    reuseTransport: Boolean = false
   ): SshHostLink {
     val harnessConfig = when (protocol) {
       HarnessProtocol.OPENCODE_NATIVE -> HarnessConfig.OpenCodeNative(registrationPath)
@@ -367,21 +372,29 @@ internal class SshHostManager(
       deviceName = config.name,
       config = harnessConfig
     )
-    return SshHostLink(scope, profile, config, secrets, transportFactory, onStatus)
+    return SshHostLink(scope, profile, config, secrets, if (reuseTransport) transports else transportFactory, onStatus = onStatus)
   }
+
+  private fun pinnedVerifier(config: SshHostConfig): SshHostKeyVerifier {
+    val pin = config.hostKeyFingerprint?.takeIf(String::isNotBlank)
+      ?: throw SshFailure(SshFailureKind.HOST_KEY_UNKNOWN, "请先确认 SSH 主机指纹", retryable = false)
+    return SshHostKeyVerifier { key ->
+      if (key.fingerprint != pin || (!config.hostKeyType.isNullOrBlank() && !key.type.equals(config.hostKeyType, ignoreCase = true))) {
+        throw SshFailure(SshFailureKind.HOST_KEY_CHANGED, "SSH 主机指纹或密钥类型已变化", retryable = false, presentedKey = key)
+      }
+      true
+    }
+  }
+
+  /** 验证测试表单中的凭据并释放 SSH 会话，不打开远端执行通道。 */
+  suspend fun testDeviceHandshake(config: SshHostConfig, secrets: SshSecrets) =
+    runInterruptible(Dispatchers.IO) { transportFactory.connect(config, secrets, pinnedVerifier(config)).use { } }
 
   /** 所有探测共享同一条已验证 SSH 连接；单项探测失败仍显式保留为 unknown。 */
   suspend fun discoverDevice(config: SshHostConfig, secrets: SshSecrets, path: String? = null): SshDeviceDiscovery =
     runInterruptible(Dispatchers.IO) {
       val now = System.currentTimeMillis()
-      val pin = config.hostKeyFingerprint?.takeIf(String::isNotBlank)
-        ?: throw SshFailure(SshFailureKind.HOST_KEY_UNKNOWN, "请先确认 SSH 主机指纹", retryable = false)
-      transports.connect(config, secrets, SshHostKeyVerifier { key ->
-        if (key.fingerprint != pin || (!config.hostKeyType.isNullOrBlank() && !key.type.equals(config.hostKeyType, ignoreCase = true))) {
-          throw SshFailure(SshFailureKind.HOST_KEY_CHANGED, "SSH 主机指纹或密钥类型已变化", retryable = false, presentedKey = key)
-        }
-        true
-      }).use { connection ->
+      transports.connect(config, secrets, pinnedVerifier(config)).use { connection ->
         val environment = try {
           val result = connection.exec("printf 'LAGOON_OS %s\\n' \"$(uname -s 2>/dev/null)\"", 10_000)
           val tagged = result.stdout.lineSequence().filter { it.startsWith("LAGOON_OS ") }.toList()
@@ -444,16 +457,33 @@ internal class SshHostManager(
       }).use { SshHarnessProbe(it).discover(path) }
     }
 
-  /** 显式启动或重启远端 OpenCode 后台服务（仅用户手动触发，发现流程永不调用）。 */
-  suspend fun startOpenCodeService(config: SshHostConfig, secrets: SshSecrets): OpenCodeServiceResult =
-    runInterruptible(Dispatchers.IO) {
-      val pin = config.hostKeyFingerprint?.takeIf(String::isNotBlank)
-        ?: throw SshFailure(SshFailureKind.HOST_KEY_UNKNOWN, "请先确认 SSH 主机指纹", retryable = false)
-      transports.connect(config, secrets, SshHostKeyVerifier { key ->
-        if (key.fingerprint != pin) throw SshFailure(SshFailureKind.HOST_KEY_CHANGED, "SSH 主机指纹已变化", retryable = false, presentedKey = key)
-        true
-      }).use { SshOpenCodeService(it).restart() }
+  /** 显式操作默认服务，并通过正式 attach 校验该注册的监听身份和受保护读取。 */
+  suspend fun manageOpenCodeService(
+    config: SshHostConfig,
+    secrets: SshSecrets,
+    registrationPath: String?,
+    intent: OpenCodeServiceIntent
+  ): OpenCodeServiceResult {
+    val lease = transports.connectInterruptibly(config, secrets, pinnedVerifier(config))
+    return lease.use { connection ->
+      val result = runInterruptible(Dispatchers.IO) { SshOpenCodeService(connection).run(intent, registrationPath) }
+      val url = result.url ?: return@use result
+      testLink(config, secrets, {}, HarnessProtocol.OPENCODE_NATIVE, registrationPath, reuseTransport = true).use { link ->
+        try {
+          link.awaitHarness(60_000L)
+          if (!link.openCodeEndpointMatches(url)) {
+            throw SshFailure(SshFailureKind.OTHER, "命令返回的监听地址与所选注册不一致", retryable = false)
+          }
+        } catch (cancel: CancellationException) {
+          throw cancel
+        } catch (error: Exception) {
+          val detail = (error as? SshFailure)?.display() ?: "无法连接到所选服务"
+          throw SshFailure(SshFailureKind.OTHER, "OpenCode 服务就绪未确认：$detail", retryable = true)
+        }
+      }
+      result
     }
+  }
 
   suspend fun discoverCodex(config: SshHostConfig, secrets: SshSecrets): SshCodexObservation =
     runInterruptible(Dispatchers.IO) {

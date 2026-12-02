@@ -70,15 +70,20 @@ class TaskNotifications(
     val intent = Intent(Intent.ACTION_VIEW, uri, context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
     return PendingIntent.getActivity(context, notificationId(serverId, sessionId), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
   }
-  private fun action(name: String, profile: ServerProfile, session: Session, permission: PermissionRequest? = null): PendingIntent {
+  private fun action(name: String, profile: ServerProfile, session: Session, permission: PermissionRequest? = null,
+    optionId: String? = null): PendingIntent {
     val intent = Intent(context, NotificationActionReceiver::class.java).apply {
       this.action = name
-      data = Uri.parse("lagoon://action/${Uri.encode(profile.id)}/${Uri.encode(session.id)}/$name")
+      data = Uri.parse("lagoon://action/${Uri.encode(profile.id)}/${Uri.encode(session.id)}/$name").buildUpon().apply {
+        permission?.let { appendPath(it.id) }
+        optionId?.let { appendPath(it) }
+      }.build()
       putExtra("serverId", profile.id)
       putExtra("profileUrl", profile.url)
       putExtra("sessionId", session.id)
       putExtra("directory", session.directory)
       permission?.let { putExtra("permissionId", it.id); putExtra("permissionDirectory", it.directory) }
+      if (optionId != null) putExtra("permissionOptionId", optionId)
       addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
     }
     return PendingIntent.getBroadcast(context, notificationId(profile.id, session.id) xor name.hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -109,10 +114,17 @@ class TaskNotifications(
     // Per-session notifications stay ordinary: only the server-wide summary owns the Live Update /
     // island slot, otherwise every running session would compete for the status bar chip.
     if (state.phase == TaskPhase.WAITING_PERMISSION && permission != null && permission.action.isNotBlank() && permission.detail !in setOf("", "{}", "[]")) {
-      builder.addAction(0, "拒绝", action("reject", profile, session, permission))
-      if (!permission.canApproveFromNotification()) builder.addAction(0, "查看授权范围", open(profile.id, session.id))
-      else builder.addAction(0, "允许一次", action("once", profile, session, permission))
-
+      val options = permission.options
+      if (options != null) {
+        options.singleOrNull { it.kind == "reject_once" }?.let { option ->
+          builder.addAction(0, option.name, action("reject_option", profile, session, permission, option.optionId))
+        }
+        builder.addAction(0, "查看授权范围", open(profile.id, session.id))
+      } else {
+        builder.addAction(0, "拒绝", action("reject", profile, session, permission))
+        if (!permission.canApproveFromNotification()) builder.addAction(0, "查看授权范围", open(profile.id, session.id))
+        else builder.addAction(0, "允许一次", action("once", profile, session, permission))
+      }
     }
     if (state.phase == TaskPhase.WAITING_QUESTION) {
       builder.addAction(0, "回答", open(profile.id, session.id))
@@ -122,6 +134,7 @@ class TaskNotifications(
   private fun permissionSummary(permission: PermissionRequest): String = buildString {
     append(permission.action.ifBlank { "操作请求" })
     if (permission.detail.isNotBlank()) append("\n").append(permission.detail.take(600))
+    permission.options?.takeIf { it.isNotEmpty() }?.let { append("\n").append(it.joinToString(" · ") { option -> option.name }.take(200)) }
     if (permission.always.isNotEmpty()) append("\n记住规则：").append(permission.always.joinToString(", ").take(200))
   }
 

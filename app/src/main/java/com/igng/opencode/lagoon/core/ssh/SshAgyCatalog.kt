@@ -20,7 +20,7 @@ internal object SshAgyCatalog {
       ids.put(id)
     }
     val encoded = Base64.getEncoder().encodeToString(ids.toString().toByteArray(Charsets.UTF_8))
-    val result = try { ssh.exec(script(encoded), 15_000) }
+    val result = try { ssh.exec(script(encoded), 2_500) }
       catch (cancel: CancellationException) { throw cancel }
       catch (_: Exception) { null }
     if (result?.exitCode != 0) return response.put("_lagoonWorkspaceLookupComplete", false)
@@ -57,7 +57,7 @@ try:
     ids = json.loads(base64.b64decode(sys.argv[1], validate=True).decode('utf-8'))
     if not isinstance(ids, list) or len(ids) > 2000 or any(not isinstance(i, str) or len(i) > 256 for i in ids): raise ValueError()
     db = os.path.expanduser('~/.gemini/antigravity-cli/conversation_summaries.db')
-    con = sqlite3.connect('file:' + urllib.parse.quote(db) + '?mode=ro', uri=True, timeout=5)
+    con = sqlite3.connect('file:' + urllib.parse.quote(db) + '?mode=ro', uri=True, timeout=2)
     output = {}
     try:
         for start in range(0, len(ids), 400):

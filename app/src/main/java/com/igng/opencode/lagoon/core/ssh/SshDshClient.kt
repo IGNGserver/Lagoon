@@ -252,6 +252,7 @@ internal class SshDshClient(
 
   override val recoverableQuestions: Boolean get() = !link.isOpenCode
   override suspend fun forms(directory: String): List<QuestionRequest> = api().forms(directory)
+  override suspend fun recoverQuestions(sessionIds: Set<String>): QuestionRecovery = api().recoverQuestions(sessionIds)
 
   override suspend fun replyPermission(request: PermissionRequest, reply: String) = api().replyPermission(request, reply)
 

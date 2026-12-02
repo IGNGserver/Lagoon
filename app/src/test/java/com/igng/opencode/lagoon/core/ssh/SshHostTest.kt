@@ -16,6 +16,8 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
+import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.TimeUnit
 
 class SshHostTest {
@@ -135,7 +137,7 @@ class SshHostTest {
     assumeTrue(File("/bin/sh").exists())
     val root = Files.createTempDirectory("lagoon-dsh-upgrade").toFile()
     val home = File(root, "home").apply { mkdirs() }
-    val bin = File(root, "bin").apply { mkdirs() }
+    val bin = File(home, ".local/bin").apply { mkdirs() }
     val dsh = File(bin, "dsh").apply {
       writeText(
         """
@@ -146,7 +148,7 @@ class SshHostTest {
       )
       setExecutable(true)
     }
-    val transport = LocalShellTransport(home, "${bin.absolutePath}:/usr/bin:/bin")
+    val transport = LocalShellTransport(home, "/usr/bin:/bin")
     val bootstrap = SshDshBootstrap(transport, launchCommand = "dsh web", startTimeoutSeconds = 10)
     var launched: FixturePid? = null
     var replacement: FixturePid? = null
@@ -158,6 +160,9 @@ class SshHostTest {
         "a managed start must record the installed dsh fingerprint",
         File(home, ".lagoon-ssh-dsh/web.ver").isFile
       )
+      val invalidCwd = SshDshBootstrap(transport, workingDirectory = File(root, "missing").absolutePath, startTimeoutSeconds = 5)
+      assertTrue(runCatching { invalidCwd.start() }.exceptionOrNull() is SshFailure)
+      assertTrue("an unusable replacement configuration must leave the running service intact", fixturePidAlive(requireNotNull(launched)))
       // Simulate `npm i -g @deepseek-ai/dsh@next`: same command path, new bytes and a newer mtime.
       // The size change keeps the fingerprint deterministic even where mtime has 1s resolution.
       dsh.writeText(
@@ -422,12 +427,21 @@ class SshHostTest {
     )
     originals.forEach { (name, text) -> File(legacy, name).writeText(text) }
     try {
+      assumeTrue(Files.getFileStore(legacy.toPath()).supportsFileAttributeView("posix"))
+      val paths = listOf(legacy) + originals.keys.map { File(legacy, it) }
+      paths.forEach { path ->
+        Files.setPosixFilePermissions(path.toPath(), PosixFilePermissions.fromString(
+          if (path.isDirectory) "rwxr-x---" else "rw-r-----"))
+      }
+      val modes = paths.associateWith { Files.getPosixFilePermissions(it.toPath()) }
       val bootstrap = SshDshBootstrap(LocalShellTransport(fixtureHome, "/usr/bin:/bin"), startTimeoutSeconds = 5)
+      assertEquals(pid.toInt(), bootstrap.probe().pid)
       val endpoint = bootstrap.ensureRunning()
       assertTrue(endpoint.reused)
       assertEquals(pid.toInt(), endpoint.pid)
       assertEquals(".dsh-app-remote", endpoint.ownershipStateDirectory)
       originals.forEach { (name, text) -> assertEquals(text, File(legacy, name).readText()) }
+      modes.forEach { (path, mode) -> assertEquals(mode, Files.getPosixFilePermissions(path.toPath())) }
       assertTrue(fixture.isAlive)
     } finally {
       fixture.destroyForcibly(); fixture.waitFor(5, TimeUnit.SECONDS)
@@ -459,7 +473,7 @@ class SshHostTest {
     }
   }
 
-  @Test fun concurrentLagoonClientsStartOnlyOneManagedProcess() {
+  @Test fun concurrentLagoonClientsRecoverDeadLockAndStartOnlyOneManagedProcess() {
     assumeTrue(File("/bin/sh").exists())
     val root = Files.createTempDirectory("lagoon-dsh-race").toFile()
     val fixtureHome = File(root, "home").apply { mkdirs() }
@@ -473,6 +487,11 @@ class SshHostTest {
     val gate = java.util.concurrent.CountDownLatch(1)
     var launched: FixturePid? = null
     try {
+      val (deadOwner, deadPid) = startSleepFixture()
+      deadOwner.destroyForcibly()
+      assertTrue(deadOwner.waitFor(5, TimeUnit.SECONDS))
+      File(fixtureHome, ".lagoon-ssh-dsh").apply { mkdir() }
+      File(fixtureHome, ".lagoon-ssh-dsh/.bootstrap.lock").writeText(deadPid.toString())
       fun submit() = executor.submit<com.igng.opencode.lagoon.core.SshDshEndpoint> {
         gate.await()
         SshDshBootstrap(LocalShellTransport(fixtureHome, "${bin.absolutePath}:/usr/bin:/bin"),
@@ -492,6 +511,42 @@ class SshHostTest {
       File(fixtureHome, "fixture-pids").takeIf(File::isFile)?.readLines().orEmpty()
         .mapNotNull(String::toIntOrNull).forEach { pid -> runCatching { stopFixturePid(captureFixturePid(pid)) } }
       executor.shutdownNow()
+      root.deleteRecursively()
+    }
+  }
+
+  @Test fun oldLiveBootstrapMarkerIsNeverReapedAndReplacementIsNeverUnlinked() {
+    assumeTrue(File("/bin/sh").exists())
+    val root = Files.createTempDirectory("lagoon-dsh-lock-generation").toFile()
+    val state = File(root, ".lagoon-ssh-dsh").apply { mkdir() }
+    val marker = File(state, ".bootstrap.lock")
+    val path = "/usr/bin:/bin"
+    val bootstrap = SshDshBootstrap(LocalShellTransport(root, path), startTimeoutSeconds = 5)
+    val acquisition = bootstrap.startScript().substringBefore("_lock || exit 73") + "_lock || exit 73\n"
+    val holder = ProcessBuilder("/bin/sh", "-c",
+      acquisition + "printf 'ready\\n'; while [ ! -e \"\$HOME/release\" ]; do sleep 0.1; done").apply {
+      environment()["HOME"] = root.absolutePath
+      environment()["PATH"] = path
+    }.start()
+    try {
+      assertEquals("ready", holder.inputStream.bufferedReader().lineSequence().first { it == "ready" })
+      val owner = marker.readText()
+      Files.setLastModifiedTime(marker.toPath(), FileTime.fromMillis(System.currentTimeMillis() - 180_000))
+      val failure = runCatching { bootstrap.ensureRunning() }.exceptionOrNull() as SshFailure
+      assertEquals(SshFailureKind.DSH_START, failure.kind)
+      assertTrue(failure.retryable)
+      assertTrue(failure.message.orEmpty().contains("正在启动"))
+      assertEquals(owner, marker.readText())
+
+      // Simulate a replaced marker while the old shell still owns the stable guard.
+      Files.move(marker.toPath(), File(state, ".old-lock").toPath())
+      marker.writeText(owner)
+      File(root, "release").createNewFile()
+      assertTrue(holder.waitFor(5, TimeUnit.SECONDS))
+      assertEquals(0, holder.exitValue())
+      assertEquals(owner, marker.readText())
+    } finally {
+      if (holder.isAlive) { holder.destroyForcibly(); holder.waitFor(5, TimeUnit.SECONDS) }
       root.deleteRecursively()
     }
   }

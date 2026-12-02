@@ -45,6 +45,7 @@ import com.igng.opencode.lagoon.core.SshPassphrasePolicy
 import com.igng.opencode.lagoon.core.connectionTypeLabel
 import com.igng.opencode.lagoon.core.endpointSummary
 import com.igng.opencode.lagoon.core.serverSnapshots
+import com.igng.opencode.lagoon.core.ssh.OpenCodeServiceIntent
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
@@ -508,8 +509,11 @@ private fun HarnessRow(
   onAddHarness: (DeviceView, HarnessSlot) -> Unit
 ) {
   val leafId = slot.harnessId?.value
-  val canStartOpenCode = device.enabled && slot.protocol == HarnessProtocol.OPENCODE_NATIVE &&
-    (slot.availability.listening == DiscoveryValue.NO || (!slot.online && slot.attached && slot.enabled))
+  val canStartOpenCode = device.enabled && slot.protocol == HarnessProtocol.OPENCODE_NATIVE && slot.locator == null &&
+    (!slot.attached || slot.enabled) &&
+    (slot.availability.listening == DiscoveryValue.NO ||
+      slot.availability.installed == DiscoveryValue.YES && slot.availability.configured == DiscoveryValue.NO ||
+      !slot.online && slot.attached)
   if (leafId != null) {
     val dotColor = when {
       !device.enabled || !slot.enabled -> HyperTheme.colors.textTertiary
@@ -536,7 +540,7 @@ private fun HarnessRow(
           if (canStartOpenCode) {
             HyperTextAction(
               text = "启动服务",
-              onClick = { controller.startOpenCodeServiceOnDevice(device.id.value) }
+              onClick = { controller.manageOpenCodeService(device.id.value, slot.locator, leafId, OpenCodeServiceIntent.START) }
             )
           }
           HyperSwitch(
@@ -555,7 +559,7 @@ private fun HarnessRow(
           if (canStartOpenCode) {
             HyperTextAction(
               text = "启动服务",
-              onClick = { controller.startOpenCodeServiceOnDevice(device.id.value) }
+              onClick = { controller.manageOpenCodeService(device.id.value, slot.locator, null, OpenCodeServiceIntent.START) }
             )
           }
           if (slot.attachable) HyperTextAction(
@@ -708,14 +712,34 @@ internal fun HarnessDetailScreen(
             HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = HyperTheme.colors.divider)
             HyperRow(
               title = "服务状态",
-              summary = transportError ?: "应用只附着设备上运行中的服务，不会接管或终止它"
+              summary = transportError ?: if (profile.sshServicePath == null) "使用设备上的默认服务" else "连接所选注册路径对应的服务"
             )
             HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = HyperTheme.colors.divider)
-            HyperRow(
-              title = "启动或重启服务",
-              summary = "在设备上运行 opencode service，再重新读取注册并重连",
-              trailing = { HyperTextAction("执行", onClick = { controller.restartOpenCodeService(profile.id) }) }
-            )
+            if (profile.sshServicePath == null) {
+              listOf(OpenCodeServiceIntent.START, OpenCodeServiceIntent.RESTART).forEach { intent ->
+                if (intent == OpenCodeServiceIntent.RESTART)
+                  HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = HyperTheme.colors.divider)
+                HyperRow(
+                  title = intent.label,
+                  summary = if (intent == OpenCodeServiceIntent.RESTART) "会中断此 OpenCode 实例的当前连接" else null,
+                  trailing = {
+                    HyperTextAction("执行", enabled = profile.effectiveEnabled, onClick = {
+                      profile.deviceId?.let { controller.manageOpenCodeService(it, profile.sshServicePath, profile.id, intent) }
+                    })
+                  }
+                )
+              }
+            } else {
+              HyperRow(
+                title = "刷新连接",
+                summary = "请在设备上管理此注册路径对应的 OpenCode 实例",
+                trailing = {
+                  HyperTextAction("刷新", enabled = profile.effectiveEnabled, onClick = {
+                    controller.refreshOpenCodeService(profile.id)
+                  })
+                }
+              )
+            }
           }
         }
       }

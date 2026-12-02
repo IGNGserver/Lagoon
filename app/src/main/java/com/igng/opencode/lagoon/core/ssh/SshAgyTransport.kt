@@ -17,8 +17,10 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /**
@@ -118,6 +120,8 @@ internal class SshAgyTransport(
   override val initialization: JSONObject?
     get() = if (rpc.isClosed) null else initializedCapabilities?.let { JSONObject(it.toString()) }
 
+  override suspend fun initialize() = ensureReady()
+
   override fun events(): Flow<JSONObject> = flow {
     val subscriber = Channel<QueuedEvent>(MAX_PENDING_EVENTS)
     synchronized(eventLock) {
@@ -153,13 +157,17 @@ internal class SshAgyTransport(
     require(method.isNotBlank() && method.length <= 256)
     ensureReady()
     val timeout = if (method == "session/prompt") 30 * 60_000L else timeoutMillis
-    val result = rpc.request(
+    return rpc.request(
       envelope = { id -> JSONObject().put("jsonrpc", "2.0").put("id", id).put("method", method).put("params", params) },
       timeout = timeout
     )
-    return if (method == "session/list" && catalog) {
-      withContext(Dispatchers.IO) { SshAgyCatalog.enrich(rpc.activeConnection(), result) }
-    } else result
+  }
+
+  override suspend fun enrichWorkspaceCatalog(response: JSONObject): JSONObject {
+    if (!catalog) return response
+    return withTimeoutOrNull(3_000) {
+      runInterruptible(Dispatchers.IO) { SshAgyCatalog.enrich(rpc.activeConnection(), response) }
+    } ?: response.put("_lagoonWorkspaceLookupComplete", false)
   }
 
   override suspend fun beginPrompt(params: JSONObject): Deferred<JSONObject> {

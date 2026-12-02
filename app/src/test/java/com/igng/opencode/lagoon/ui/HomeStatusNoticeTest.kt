@@ -2,6 +2,7 @@ package com.igng.opencode.lagoon.ui
 
 import com.igng.opencode.lagoon.core.ConnectStage
 import com.igng.opencode.lagoon.core.ConnectionStatus
+import com.igng.opencode.lagoon.core.HarnessConfig
 import com.igng.opencode.lagoon.core.HarnessProtocol
 import com.igng.opencode.lagoon.core.LagoonState
 import com.igng.opencode.lagoon.core.PresentedSshHostKey
@@ -66,6 +67,18 @@ class HomeStatusNoticeTest {
     assertEquals(MiuixToastType.ERROR, notice.type)
     assertEquals("启动服务", notice.actionLabel)
     assertEquals(HomeStatusAction.StartOpenCodeService("oc"), notice.action)
+  }
+
+  @Test fun secondOpenCodeRegistrationOffersItsOwnRefreshAction() {
+    val second = openCode.copy(id = "oc-local",
+      config = HarnessConfig.OpenCodeNative("/home/dev/.local/state/opencode/service-local.json"))
+    val state = LagoonState(
+      profiles = listOf(openCode, second), serverId = second.id,
+      allServerSnapshots = mapOf(second.id to snapshot(second, connected = false, transportError = "OpenCode 服务没有在运行"))
+    )
+    val notice = homeStatusNotice(state, now = 0L)!!
+    assertEquals("刷新连接", notice.actionLabel)
+    assertEquals(HomeStatusAction.RefreshOpenCodeService(second.id), notice.action)
   }
 
   @Test fun refreshingHidesTheStalePullToRetryLine() {

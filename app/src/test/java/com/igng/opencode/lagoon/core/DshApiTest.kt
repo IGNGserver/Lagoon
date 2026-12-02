@@ -1468,6 +1468,80 @@ class DshApiTest {
     }
   }
 
+  @Test fun tunneledLoginChecksAnOldCookieOnceBeforeAdmissionAndRecoversWithTheNextToken() = runBlocking {
+    MockWebServer().use { server ->
+      val stale = browserCookie(server)
+      val saved = mutableListOf<String>()
+      val auth = DshApi(profile(server), ServerCredentials("dsh", "old-token", stale),
+        onCookie = { saved += it }, hostHeader = "127.0.0.1:45678")
+      server.enqueue(MockResponse().setResponseCode(401))
+      server.enqueue(MockResponse().setResponseCode(401))
+      try {
+        repeat(2) {
+          val failure = runCatching { auth.probeAuth() }.exceptionOrNull() as ApiException
+          assertEquals(DshApi.AUTH_TOKEN_ROTATED, failure.code)
+        }
+        val write = runCatching { auth.createSession("/repo", "draft") }.exceptionOrNull() as ApiException
+        assertEquals(DshApi.AUTH_TOKEN_ROTATED, write.code)
+        val exchange = server.takeRequest()
+        assertEquals("old-token", exchange.requestUrl!!.queryParameter("token"))
+        assertEquals(null, exchange.getHeader("Cookie"))
+        val proof = server.takeRequest()
+        assertEquals("/", proof.path)
+        assertEquals("GET", proof.method)
+        assertEquals(stale, proof.getHeader("Cookie"))
+        assertEquals(listOf(""), saved)
+        assertEquals(2, server.requestCount)
+
+        server.enqueue(rootWith(browserCookie(server, System.currentTimeMillis() + 1_000)))
+        val next = DshApi(profile(server), ServerCredentials("dsh", "new-token"),
+          hostHeader = "127.0.0.1:45678")
+        try {
+          next.probeAuth()
+          assertEquals("new-token", server.takeRequest().requestUrl!!.queryParameter("token"))
+          assertEquals(3, server.requestCount)
+        } finally { next.close() }
+      } finally { auth.close() }
+    }
+  }
+
+  @Test fun protectedIndexFailurePreservesItsStatusAndTheSavedCookie() = runBlocking {
+    MockWebServer().use { server ->
+      val saved = mutableListOf<String>()
+      val auth = DshApi(profile(server), ServerCredentials("dsh", "old-token", browserCookie(server)),
+        onCookie = { saved += it }, hostHeader = "127.0.0.1:45678")
+      server.enqueue(MockResponse().setResponseCode(401))
+      server.enqueue(MockResponse().setResponseCode(403))
+      try {
+        val error = runCatching { auth.probeAuth() }.exceptionOrNull() as ApiException
+        assertEquals(403, error.status)
+        assertEquals("http/403", error.code)
+        assertTrue(saved.isEmpty())
+        assertEquals(2, server.requestCount)
+      } finally { auth.close() }
+    }
+  }
+
+  @Test fun acceptedTunneledFallbackCanBeUsedButNeverReplaysTheWriteAfterRevocation() = runBlocking {
+    MockWebServer().use { server ->
+      val cookie = browserCookie(server)
+      server.enqueue(MockResponse().setResponseCode(401))
+      server.enqueue(MockResponse().setResponseCode(200))
+      server.enqueue(MockResponse().setResponseCode(401))
+      val auth = DshApi(profile(server), ServerCredentials("dsh", "old-token", cookie),
+        hostHeader = "127.0.0.1:45678")
+      try {
+        repeat(2) { auth.probeAuth() }
+        val write = runCatching { auth.createSession("/repo", "draft") }.exceptionOrNull() as ApiException
+        assertEquals(DshApi.AUTH_TOKEN_ROTATED, write.code)
+        server.takeRequest()
+        assertEquals(cookie, server.takeRequest().getHeader("Cookie"))
+        assertEquals("/api/session/create", server.takeRequest().path)
+        assertEquals(3, server.requestCount)
+      } finally { auth.close() }
+    }
+  }
+
   @Test fun oldBrowserCookieIsRenewedInBackgroundWhileTokenStillWorks() = runBlocking {
     MockWebServer().use { server ->
       val now = System.currentTimeMillis()
@@ -1789,6 +1863,7 @@ class DshApiTest {
   @Test fun tunnelTokenRejectionKeepsTheSavedBrowserCookie() = runBlocking {
     MockWebServer().use { server ->
       server.enqueue(MockResponse().setResponseCode(401).setBody("unauthorized"))
+      server.enqueue(MockResponse().setResponseCode(200))
       server.enqueue(envelope("""{"items":[]}"""))
       val cleared = mutableListOf<String>()
       val payload = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
@@ -1806,6 +1881,9 @@ class DshApiTest {
       val login = server.takeRequest(2, TimeUnit.SECONDS)
       assertNotNull(login)
       assertTrue(login!!.path!!.contains("token=old-token"))
+      val proof = server.takeRequest(2, TimeUnit.SECONDS)
+      assertEquals("/", proof?.path)
+      assertEquals(cookie, proof?.getHeader("Cookie"))
       val list = server.takeRequest(2, TimeUnit.SECONDS)
       assertNotNull(list)
       assertTrue(list!!.getHeader("Cookie").orEmpty().startsWith("dsh-auth-abc=v1."))
@@ -1815,14 +1893,20 @@ class DshApiTest {
 
   @Test fun tunnelHostHeaderIsAppliedToEveryRequest() = runBlocking {
     MockWebServer().use { server ->
-      server.enqueue(rootOk())
-      server.enqueue(MockResponse().setResponseCode(401))
+      repeat(2) {
+        server.enqueue(rootOk())
+        server.enqueue(MockResponse().setResponseCode(401))
+      }
       val client = DshApi(profile(server), ServerCredentials("dsh", "tok"), hostHeader = "127.0.0.1:45678")
-      runCatching { client.health() }
-      val request = server.takeRequest(2, TimeUnit.SECONDS)
-      assertNotNull(request)
-      assertEquals("127.0.0.1:45678", request!!.getHeader("Host"))
-      client.close()
+      try {
+        val error = runCatching { client.health() }.exceptionOrNull() as? ApiException
+        assertEquals(401, error?.status)
+        repeat(4) {
+          val request = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+          assertEquals("127.0.0.1:45678", request.getHeader("Host"))
+        }
+        assertEquals(4, server.requestCount)
+      } finally { client.close() }
     }
   }
 

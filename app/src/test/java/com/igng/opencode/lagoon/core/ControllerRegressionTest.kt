@@ -56,7 +56,7 @@ class ControllerRegressionTest {
     val savedStore = ServerStore(preferences(), preferences(), { it }, { it }) {
       mutable.value.profiles.ifEmpty { listOfNotNull(mutable.value.serverId?.let { ServerProfile(it, it, "https://fixture.invalid") }) }
     }
-    put(c,"store",savedStore);put(c,"cache",OfflineCache(context.getSharedPreferences("cache",0),{it},{it}));put(c,"sendMutex",kotlinx.coroutines.sync.Mutex()); put(c,"referenceMutex",kotlinx.coroutines.sync.Mutex()); put(c,"monitorRequested",mutableSetOf<String>()); put(c,"draftWrites",mutableMapOf<String,Job>()); put(c,"attentionJobs",mutableMapOf<String,Job>()); put(c,"waitingEventSeqAt",mutableMapOf<String,Long>())
+    put(c,"store",savedStore);put(c,"cache",OfflineCache(context.getSharedPreferences("cache",0),{it},{it}));put(c,"sendMutex",kotlinx.coroutines.sync.Mutex()); put(c,"referenceMutex",kotlinx.coroutines.sync.Mutex()); put(c,"monitorStart",MonitorStartRequest()); put(c,"draftWrites",mutableMapOf<String,Job>()); put(c,"attentionJobs",mutableMapOf<String,Job>()); put(c,"waitingEventSeqAt",mutableMapOf<String,Long>())
     put(c, "resolvedPermissions", linkedSetOf<String>()); put(c,"directoryHealth",DirectoryHealth())
     put(c, "connectTrace", ConnectTrace()); put(c, "openTrace", ConnectTrace()); put(c, "transcriptMemory", TranscriptMemory()); put(c, "queuedSends", mutableListOf<Any>())
     put(c, "storeDispatcher", Dispatchers.IO.limitedParallelism(1))
@@ -64,6 +64,19 @@ class ControllerRegressionTest {
     return c to mutable
   }
   private fun api(s:MockWebServer) = OpenCodeApi(ServerProfile("server","Server",s.url("/").toString(),allowCleartext=true), "fixture")
+  private val mutationDocument = """{"paths":{
+    "/api/session/{id}/revert/stage":{"post":{"requestBody":{"content":{"application/json":{"schema":{"properties":{"messageID":{"type":"string"}}}}}}}},
+    "/api/session/{id}/revert":{"delete":{}},
+    "/api/session/{id}/fork":{"post":{}},
+    "/api/session/{id}/view":{"post":{"requestBody":{"content":{"application/json":{"schema":{"properties":{"idle":{"type":"number"}}}}}}}}
+  }}"""
+  private suspend fun mutationReadyApi(server: MockWebServer): OpenCodeApi {
+    server.enqueue(MockResponse().setBody(mutationDocument))
+    return api(server).also {
+      assertTrue(it.discoverCapabilities().documented)
+      assertEquals("/openapi.json", server.takeRequest(2, TimeUnit.SECONDS)?.path)
+    }
+  }
   private suspend fun refresh(c:LagoonController, controlOnly:Boolean = true) = suspendCoroutine<Unit> { cont ->
     try {
       val m = LagoonController::class.java.getDeclaredMethod("loadAll", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Continuation::class.java).apply{isAccessible=true}
@@ -167,6 +180,7 @@ class ControllerRegressionTest {
       server.dispatcher = object : Dispatcher() {
         override fun dispatch(request: RecordedRequest): MockResponse {
           paths += request.path.orEmpty()
+          if (request.path == "/openapi.json") return MockResponse().setBody(mutationDocument)
           if (request.path == "/api/session/s/view") {
             bodies += request.body.readUtf8()
             return MockResponse().setResponseCode(200).setBody("{}")
@@ -177,7 +191,10 @@ class ControllerRegressionTest {
       val profile = ServerProfile("server", "Server", server.url("/").toString(), allowCleartext = true)
       val session = Session("s", "/repo", "Title", 1, idle = 100, viewed = 10)
       val notice = SessionNotice("n", "s", System.currentTimeMillis(), false)
-      val (controller, state) = controller(OpenCodeApi(profile, "fixture"),
+      val client = OpenCodeApi(profile, "fixture")
+      assertTrue(client.discoverCapabilities().sessionView != null)
+      paths.clear()
+      val (controller, state) = controller(client,
         LagoonState(profiles = listOf(profile), serverId = "server", connected = true,
           sessions = listOf(session), notices = listOf(notice), capabilities = ApiCapabilities.BASELINE))
       put(controller, "allSnapshots", mutableMapOf<String, ServerOverviewSnapshot>())
@@ -1183,11 +1200,12 @@ class ControllerRegressionTest {
 
   @Test fun nativeRevertAndRestoreUpdateBoundaryOnlyAfterAcknowledgement() = runBlocking {
     MockWebServer().use { server ->
+      val client = mutationReadyApi(server)
       server.enqueue(MockResponse().setBody("{}")); server.enqueue(MockResponse().setBody("{}"))
       val original = Session("session", "/repo", "Task", 1)
       val message = Message("msg_2", "user", 1, listOf(MessagePart("part", "text", text = "Task")))
       val profile = ServerProfile("server", "Native", server.url("/").toString(), allowCleartext = true)
-      val (controller, state) = controller(api(server), LagoonState(profiles = listOf(profile), serverId = profile.id,
+      val (controller, state) = controller(client, LagoonState(profiles = listOf(profile), serverId = profile.id,
         connected = true, sessions = listOf(original), sessionId = original.id, messages = listOf(message),
         capabilities = ApiCapabilities.BASELINE))
       var callbacks = 0
@@ -1225,11 +1243,12 @@ class ControllerRegressionTest {
 
   @Test fun sendingDuringTimelineMutationKeepsDraftAndDoesNotIssueASecondMutation() = runBlocking {
     MockWebServer().use { server ->
+      val client = mutationReadyApi(server)
       server.enqueue(MockResponse().setBody("{}").setBodyDelay(250, TimeUnit.MILLISECONDS))
       val original = Session("session", "/repo", "Task", 1)
       val message = Message("msg_2", "user", 1, emptyList())
       val profile = ServerProfile("server", "Native", server.url("/").toString(), allowCleartext = true)
-      val (controller, state) = controller(api(server), LagoonState(profiles = listOf(profile), serverId = profile.id,
+      val (controller, state) = controller(client, LagoonState(profiles = listOf(profile), serverId = profile.id,
         connected = true, sessions = listOf(original), sessionId = original.id, messages = listOf(message),
         capabilities = ApiCapabilities.BASELINE, draft = "Do not lose this draft"))
       val revert = controller.revert(message.id)
@@ -1238,17 +1257,18 @@ class ControllerRegressionTest {
       controller.send("Do not lose this draft", accepted = { accepted = true }).join()
       revert.join()
       assertFalse(accepted); assertEquals("Do not lose this draft", state.value.draft)
-      assertEquals(1, server.requestCount)
+      assertEquals(2, server.requestCount)
     }
   }
 
   @Test fun delayedTimelineMutationCannotCommitIntoReplacedRouteOrInvokeOldDialog() = runBlocking {
     MockWebServer().use { server ->
+      val client = mutationReadyApi(server)
       server.enqueue(MockResponse().setBody("{}").setBodyDelay(250, TimeUnit.MILLISECONDS))
       val original = Session("session", "/repo", "Task", 1)
       val message = Message("msg_2", "user", 1, emptyList())
       val profile = ServerProfile("server", "Native", server.url("/").toString(), allowCleartext = true)
-      val (controller, state) = controller(api(server), LagoonState(profiles = listOf(profile), serverId = profile.id,
+      val (controller, state) = controller(client, LagoonState(profiles = listOf(profile), serverId = profile.id,
         connected = true, sessions = listOf(original), sessionId = original.id, messages = listOf(message),
         capabilities = ApiCapabilities.BASELINE))
       var callbacks = 0
@@ -1258,14 +1278,15 @@ class ControllerRegressionTest {
       state.value = state.value.copy(profiles = listOf(replacement))
       job.join()
       assertNull(state.value.session?.revertMessageId); assertEquals(0, callbacks)
-      assertEquals(1, server.requestCount)
+      assertEquals(2, server.requestCount)
     }
   }
 
   @Test fun forkResponseSelectsNewSession() = runBlocking {
     MockWebServer().use { s ->
+      val api = mutationReadyApi(s)
       s.enqueue(MockResponse().setBody("""{"version":"2.0.22"}"""));s.enqueue(MockResponse().setBody("""{"data":{"id":"forked","location":{"directory":"/repo"},"title":"Fork","time":{}}}"""))
-      val api=api(s);api.health()
+      api.health()
       val profile = ServerProfile("server", "Native", s.url("/").toString(), allowCleartext = true)
       val(c,state)=controller(api,LagoonState(profiles=listOf(profile),serverId="server",connected=true,
         capabilities=ApiCapabilities.BASELINE,sessions=listOf(Session("original","/repo","Original",0)),sessionId="original"))
@@ -1333,8 +1354,8 @@ class ControllerRegressionTest {
     MockWebServer().use { a -> MockWebServer().use { b ->
       a.dispatcher=object:Dispatcher(){override fun dispatch(r:RecordedRequest):MockResponse = when {
         r.path!!.startsWith("/api/info") -> MockResponse().setBody("""{"version":"2.0.22"}""")
-        r.path!!.startsWith("/api/session/sa/prompt") -> MockResponse().setBody("{}").setBodyDelay(350,TimeUnit.MILLISECONDS)
-        r.path!!.contains("/prompt") -> MockResponse().setBody("{}")
+        r.path!!.startsWith("/api/session/sa/prompt") -> r.promptAdmission().setBodyDelay(350,TimeUnit.MILLISECONDS)
+        r.path!!.contains("/prompt") -> r.promptAdmission()
         else -> MockResponse().setBody("""{"data":[]}""")
       }}
       val aa=api(a);aa.health();a.takeRequest()
@@ -1445,6 +1466,50 @@ class ControllerRegressionTest {
       assertFalse(attachmentKey(null) in state.value.pendingAttachments)
       assertEquals(1, List(server.requestCount) { server.takeRequest() }.count { it.method == "POST" && it.requestUrl!!.encodedPath == "/api/session" })
     }
+  }
+
+  @Test fun partiallyCreatedDshDraftKeepsInputAndOpensRecoveredSessionWithoutSending() = runBlocking {
+    val profile = ServerProfile("server", "DSH", "https://fixture.invalid", protocol = HarnessProtocol.DSH)
+    val created = Session("persisted", "/repo", "Imported", 1, blank = true)
+    val photo = LocalAttachment("a1", "photo.jpg", "image/jpeg", 10, "/nonexistent/a1")
+    val reads = mutableListOf<String>()
+    var creates = 0
+    var sends = 0
+    val client = object : HarnessClient by OpenCodeApi(profile, "fixture") {
+      override suspend fun createSession(directory: String, title: String, workspaceId: String?): Session {
+        creates++
+        throw ApiException(200, "Failed after creation", "session/workspace-attach-failed",
+          org.json.JSONObject().put("sessionId", created.id))
+      }
+
+      override suspend fun session(id: String): Session {
+        reads += id
+        return created
+      }
+
+      override suspend fun send(session: Session, text: String, agent: String?, model: ModelChoice?,
+        references: List<FileReference>, inline: List<InlineFile>, id: String, delivery: Delivery) { sends++ }
+    }
+    try {
+      val (controller, state) = controller(client, LagoonState(profiles = listOf(profile), serverId = profile.id,
+        connected = true, projects = listOf(Project("repo", "/repo", "Repo")), projectId = "repo",
+        pendingAttachments = mapOf(attachmentKey(null) to listOf(photo))))
+      controller.startSession("Name", "Keep this draft").join()
+      val recovery = state.value.dshWorkspaceRecovery()!!
+      assertEquals(created.id, recovery.session?.id)
+      assertNull(state.value.sessionId)
+      assertEquals("Keep this draft", state.value.draft)
+      assertEquals(listOf(photo), state.value.attachments)
+      controller.startSession("Name", "Keep this draft").join()
+      controller.recoverDshWorkspaceSession(recovery).join()
+      assertEquals(created.id, state.value.sessionId)
+      assertEquals("Keep this draft", state.value.draft)
+      assertEquals(listOf(photo), state.value.attachments)
+      assertNull(state.value.dshWorkspaceRecovery())
+      assertEquals(listOf(created.id), reads)
+      assertEquals(1, creates)
+      assertEquals(0, sends)
+    } finally { client.close() }
   }
   @Test fun scopeIsAFilterThatSurvivesUnknownProjects() {
     val (controller, state) = controller(OpenCodeApi(ServerProfile("server","Server","https://example.invalid"), "x"),
@@ -1703,7 +1768,7 @@ class ControllerRegressionTest {
           "/api/info" -> MockResponse().setBody("""{"version":"2.0.22"}""")
           "/api/session" -> MockResponse().setBody("""{"data":[{"id":"s","projectID":"p","location":{"directory":"/repo"},"time":{"created":1,"updated":1}}],"cursor":{}}""")
           "/api/session/active" -> MockResponse().setBody("""{"data":{}}""")
-          "/api/session/s/prompt" -> { prompts += request.body.readUtf8(); MockResponse().setResponseCode(204) }
+          "/api/session/s/prompt" -> { prompts += request.body.clone().readUtf8(); request.promptAdmission() }
           else -> MockResponse().setBody("""{"data":[]}""")
         }
       } }
@@ -1840,7 +1905,7 @@ class ControllerRegressionTest {
           "/api/info" -> MockResponse().setBody("""{"version":"2.0.22"}""")
           "/api/session" -> MockResponse().setBody("""{"data":{"id":"created","location":{"directory":"/repo"},"title":"","time":{}}}""")
           "/api/session/created/agent" -> MockResponse().setResponseCode(204)
-          "/api/session/created/prompt" -> MockResponse().setResponseCode(204)
+          "/api/session/created/prompt" -> request.promptAdmission()
           else -> MockResponse().setBody("""{"data":[]}""")
         }
       }
@@ -1926,7 +1991,7 @@ class ControllerRegressionTest {
         override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl!!.encodedPath) {
           "/api/info" -> MockResponse().setBody("""{"version":"2.0.22"}""")
           "/api/session" -> MockResponse().setBody("""{"data":{"id":"new-sess","location":{"directory":"/repo"},"title":"新会话","time":{}}}""")
-          "/api/session/new-sess/prompt" -> MockResponse().setResponseCode(204)
+          "/api/session/new-sess/prompt" -> request.promptAdmission()
           else -> MockResponse().setBody("""{"data":[]}""")
         }
       }

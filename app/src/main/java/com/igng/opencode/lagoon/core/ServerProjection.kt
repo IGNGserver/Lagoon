@@ -40,6 +40,7 @@ internal fun LagoonState.computeServerSnapshots(): Map<String, ServerOverviewSna
     degraded = degraded,
     streamConnected = streamConnected,
     projects = projects,
+    workspaceCatalogNotice = workspaceCatalogNotice,
     sessions = sessions,
     parents = parents,
     tasks = tasks,

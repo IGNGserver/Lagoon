@@ -332,7 +332,10 @@ internal class DeviceCoordinator(
           HarnessProtocol.OPENCODE_NATIVE,
           local.openCode.registrationPath,
           "OpenCode（开发版）",
-          local.openCodeStatus(DeviceDiscovery.DEFAULT_TTL_MS)
+          local.openCodeStatus(DeviceDiscovery.DEFAULT_TTL_MS).copy(reason = when {
+            local.openCode.listening == false -> "请在设备上启动此 OpenCode 实例，再刷新检测"
+            else -> openCodeDetail(local).takeIf { it.isNotBlank() }
+          })
         )
       }
       val environmentNote = when (found.environmentIssue) {
@@ -356,6 +359,8 @@ internal class DeviceCoordinator(
           "OpenCode 服务没有响应（注册可能已过期）；重启 opencode service 后刷新检测"
         SshDiscoveryReason.AUTHENTICATION_FAILED ->
           "OpenCode 拒绝了注册文件里的凭据；重启服务重新生成注册"
+        SshDiscoveryReason.AUTHENTICATION_UNVERIFIED -> "服务正在监听，连接后确认认证"
+        SshDiscoveryReason.LOOSE_PERMISSIONS -> "服务正在监听，连接后确认认证；注册文件允许同组用户改写"
         SshDiscoveryReason.REGISTRATION_STALE ->
           "注册文件与运行中的服务不一致（服务可能已重启）；刷新检测会重新绑定"
         SshDiscoveryReason.VERSION_MISMATCH -> "注册文件版本与运行中的服务不一致；重启服务后刷新"

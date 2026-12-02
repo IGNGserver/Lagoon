@@ -18,6 +18,16 @@ internal fun operationKey(server: String?, session: String?, project: String?, a
 /** Pending phone attachments belong to one composer: a session, or the not-yet-created draft. */
 internal fun attachmentKey(session: String?): String = session ?: "draft"
 
+@ConsistentCopyVisibility
+data class QueueEditDraft internal constructor(
+  val profile: ServerProfile,
+  val itemId: String,
+  val original: String,
+  val attachments: List<Attachment>,
+  val edit: QueueAction.Edit,
+  val error: String? = null
+)
+
 @Immutable
 data class LagoonState(
   /** 唯一真源的 SSH 设备列表（含每台设备下挂载的 Harness）。 */
@@ -62,6 +72,7 @@ data class LagoonState(
   val projectId: String? = null,
   /** Read-only project/workspace titles of the writable server, used only for row labels. */
   val workspaceCatalog: List<Project> = emptyList(),
+  val workspaceCatalogNotice: String? = null,
   /** Home list filter: null = 全部会话 (default), otherwise one project id. Not the execution target. */
   val scopeProjectId: String? = null,
   /** Multi-Harness workspace filter; only meaningful while [multiServerView] is true. */
@@ -102,7 +113,9 @@ data class LagoonState(
   val previews: Map<String, SessionPreview> = emptyMap(),
   val resources: Map<String, ResourceStatus> = emptyMap(),
   val pendingOperations: Set<String> = emptySet(),
+  val queueEditDrafts: Map<SessionTarget, QueueEditDraft> = emptyMap(),
   val uncertainForks: List<ForkMutationTarget> = emptyList(),
+  val dshWorkspaceRecoveries: List<DshWorkspaceRecovery> = emptyList(),
   val agentChanged: Boolean = false,
   val modelChanged: Boolean = false,
   val draftSessions: Set<String> = emptySet(),

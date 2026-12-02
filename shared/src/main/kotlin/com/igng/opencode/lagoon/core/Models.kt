@@ -144,6 +144,7 @@ data class MessagePart(
   /** Detached structured tool metadata, retained for protocol diagnostics and future typed adapters. */
   val metadata: String = ""
 )
+data class PermissionOption(val optionId: String, val name: String, val kind: String)
 data class PermissionRequest(
   val id: String,
   val sessionId: String,
@@ -154,7 +155,9 @@ data class PermissionRequest(
   val toolMessageId: String = "",
   val toolCallId: String = "",
   /** This grant requires opening the full request and an explicit decision for this request. */
-  val manualOnly: Boolean = false
+  val manualOnly: Boolean = false,
+  /** null delegates to the adapter's standard choices; an explicit list belongs to this request. */
+  val options: List<PermissionOption>? = null
 )
 data class QuestionOption(val label: String, val description: String, val value: String = label)
 data class QuestionPrompt(
@@ -224,7 +227,9 @@ data class TaskState(
   /** Last-known activity whose relevant server reads failed or were incomplete; not a live claim. */
   val uncertain: Boolean = false,
   /** The server admitted input which has not yet been verified absent from its inbox. */
-  val pendingInput: Boolean = false
+  val pendingInput: Boolean = false,
+  /** Stable protocol turn ID when the adapter supplies one. */
+  val turnId: String? = null
 ) {
   val active: Boolean get() = when (phase) {
     TaskPhase.THINKING, TaskPhase.TOOL, TaskPhase.SUBAGENT, TaskPhase.TESTING, TaskPhase.WAITING_PERMISSION, TaskPhase.WAITING_QUESTION, TaskPhase.WAITING_SERVER -> true
@@ -333,7 +338,12 @@ internal fun JSONObject.toModelChoice(): ModelChoice? {
   return if (provider.isBlank() || model.isBlank()) null else ModelChoice(provider, model, str("name").ifBlank { model }, str("variant").ifBlank { null })
 }
 internal fun JSONArray.toAttachments(): List<Attachment> = objects().mapNotNull {
-  val url = it.str("uri").ifBlank { it.str("url") }.ifBlank { it.str("path") }
+  val url = it.str("uri").ifBlank { it.str("url") }.ifBlank { it.str("path") }.ifBlank {
+    val source = it.optJSONObject("source")
+    val sourceUri = source?.str("uri").orEmpty()
+    if (sourceUri.isNotBlank() && !it.str("mime").startsWith("image/")) sourceUri else
+      resolvedPromptDataUri(it).orEmpty().ifBlank { sourceUri }
+  }
   if (url.isBlank()) null else Attachment(url, it.str("mime").ifBlank { it.str("mediaType") }, it.str("name").ifBlank { it.str("filename") })
 }
 internal fun JSONArray.contentText(): String = objects().mapNotNull { item ->
@@ -506,9 +516,19 @@ internal fun JSONObject.toPermission(directory: String): PermissionRequest {
   return PermissionRequest(
     str("id"), str("sessionID"), directory, str("action"), detail,
     arr("save").strings(), source.str("messageID"), source.str("id"),
-    manualOnly = optBoolean("manualOnly", false)
+    manualOnly = optBoolean("manualOnly", false),
+    options = optJSONArray("_lagoonPermissionOptions")?.permissionOptions()
   )
 }
+
+internal fun JSONArray.permissionOptions(): List<PermissionOption> =
+  objects().mapNotNull { item ->
+    val id = item.str("optionId")
+    val name = item.str("name")
+    val kind = item.str("kind")
+    if (id.isBlank() || name.isBlank() || kind !in setOf("allow_once", "allow_always", "reject_once", "reject_always")) null
+    else PermissionOption(id, name, kind)
+  }.groupBy(PermissionOption::optionId).values.mapNotNull { it.singleOrNull() }
 /**
  * `FileDiff.Info` from `GET /api/session/{id}/diff`: `{file, patch, additions, deletions, status, more?}`.
  * There is no `after` on the wire — the field of that name is a local "cannot render" note, filled here
@@ -553,7 +573,7 @@ object TaskReducer {
       TaskState(sessionId, if (continuing) previous!!.phase else TaskPhase.THINKING, TaskState.RUNNING_DETAIL,
         if (continuing) previous!!.since else System.currentTimeMillis(),
         activeAt = if (continuing && previous!!.activeAt >= 0) previous!!.activeAt else idleBaseline,
-        pendingInput = previous?.pendingInput == true)
+        pendingInput = previous?.pendingInput == true, turnId = previous?.turnId?.takeIf { continuing })
     }
     previous?.active == true -> previous!!
     previous?.phase in TaskState.TERMINAL_PHASES -> previous!!
@@ -608,8 +628,11 @@ object TaskReducer {
   fun event(sessionId: String, type: String, properties: JSONObject, previous: TaskState?, timestamp: Long = 0): TaskState? {
     val since = previous?.since ?: System.currentTimeMillis()
     val at = timestamp.takeIf { it > 0 } ?: System.currentTimeMillis()
+    val turnId = properties.str("turnID").takeIf(String::isNotBlank)
     val next = when (type) {
-      "session.execution.started" -> status(sessionId, true, previous?.takeIf { it.active }, at).let {
+      "session.execution.started" -> status(sessionId, true, previous?.takeIf {
+        it.active && (turnId == null || it.turnId == null || it.turnId == turnId)
+      }, at).let {
         if (it.pendingInput) it.copy(phase = TaskPhase.THINKING, detail = TaskState.RUNNING_DETAIL)
         else it
       }
@@ -621,12 +644,13 @@ object TaskReducer {
       // sessions this phone is not following. OpenCode v2 itself only sends `session.execution.*`.
       "session.status" -> when (properties.obj("status").str("type")) {
         "busy", "retry" -> running(sessionId, TaskPhase.THINKING, previous, since, at)
-        "idle" -> idle(sessionId, previous)
+        "idle" -> if (properties.optBoolean("unverified")) previous?.takeIf { it.active }?.copy(uncertain = true)
+          else idle(sessionId, previous)
         else -> previous
       }
       "session.idle" -> idle(sessionId, previous)
-      "session.error" -> TaskState(sessionId, TaskPhase.FAILED,
-        properties.errorMessage().ifBlank { "执行失败" }, since, at)
+      "session.error" -> if (properties.optBoolean("unverified")) previous?.takeIf { it.active }?.copy(uncertain = true)
+        else TaskState(sessionId, TaskPhase.FAILED, properties.errorMessage().ifBlank { "执行失败" }, since, at)
       // 服务端“后台工作尚未完成”的合成消息只影响时间线，不再改变根会话的执行状态。
       "session.synthetic" -> null
       "permission.asked" -> waiting(sessionId, TaskPhase.WAITING_PERMISSION, "等待权限确认", previous, since)
@@ -654,6 +678,7 @@ object TaskReducer {
     }
     return if (previous?.pendingInput == true && next?.phase in TaskState.TERMINAL_PHASES)
       previous.copy(phase = TaskPhase.WAITING_SERVER, detail = "等待服务器处理", uncertain = false)
-    else next?.copy(pendingInput = previous?.pendingInput == true)
+    else next?.copy(pendingInput = previous?.pendingInput == true,
+      turnId = turnId ?: previous?.takeIf { it.active }?.turnId)
   }
 }

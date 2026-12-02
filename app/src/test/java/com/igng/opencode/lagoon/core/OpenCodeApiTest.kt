@@ -7,6 +7,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -18,9 +20,47 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /** Requests and payloads against the OpenCode 2.x contract (`packages/protocol`). */
+internal fun promptAdmission(sessionId: String, id: String, text: String, delivery: String = "steer"): MockResponse {
+  val item = JSONObject().put("id", id).put("sessionID", sessionId).put("type", "user").put("delivery", delivery)
+    .put("time", JSONObject().put("created", 1)).put("payload", JSONObject().put("text", text))
+  return MockResponse().setBody(JSONObject().put("data", item).toString())
+}
+
+internal fun RecordedRequest.promptAdmission(): MockResponse {
+  val input = JSONObject(body.clone().readUtf8())
+  return promptAdmission(requestUrl!!.pathSegments[2], input.getString("id"), input.getString("text"), input.getString("delivery"))
+}
+
 class OpenCodeApiTest {
   // Match the fixture's loopback listener exactly; write retries must not hide localhost IPv6/IPv4 mismatches.
   private fun api(server: MockWebServer) = OpenCodeApi(ServerProfile("local", "Local", server.url("/").newBuilder().host("127.0.0.1").build().toString().trimEnd('/'), "opencode", allowCleartext = true), "secret")
+
+  @Test fun failedCapabilityReadIsRetriedAndDoesNotAdvertiseArchive() = runBlocking {
+    MockWebServer().use { server ->
+      server.enqueue(MockResponse().setResponseCode(503))
+      server.enqueue(MockResponse().setBody("""{"paths":{"/api/session/{sessionID}/rename":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"title":{"type":"string"}}}}}}}}}}"""))
+      val client = api(server)
+      assertFalse(client.discoverCapabilities().documented)
+      assertNull(client.capabilities().archive)
+      assertTrue(client.discoverCapabilities().supports(SessionAction.RENAME))
+      assertNull(client.discoverCapabilities().archive)
+      assertEquals(2, server.requestCount)
+    }
+  }
+
+  @Test fun interruptDistinguishesConfirmedStopFromIdleAndLegacyAcknowledgement() = runBlocking {
+    MockWebServer().use { server ->
+      server.enqueue(MockResponse().setBody("""{"interrupted":false}"""))
+      server.enqueue(MockResponse().setBody("""{"interrupted":true}"""))
+      server.enqueue(MockResponse().setResponseCode(204))
+      val client = api(server)
+      val session = Session("run", "/repo", "Run", 0)
+      assertEquals(StopResult.NOT_INTERRUPTED, client.abort(session))
+      assertEquals(StopResult.INTERRUPTED, client.abort(session))
+      assertEquals(StopResult.REQUESTED, client.abort(session))
+      repeat(3) { assertEquals("/api/session/run/interrupt", server.takeRequest().path) }
+    }
+  }
 
   @Test fun healthReadsTheServerVersionFromApiInfoWithBasicAuth() = runBlocking {
     MockWebServer().use { server ->
@@ -60,7 +100,8 @@ class OpenCodeApiTest {
 
   @Test fun promptCarriesClientIdDeliveryMetadataAndInlineFilesAfterSwitchingSelection() = runBlocking {
     MockWebServer().use { server ->
-      repeat(3) { server.enqueue(MockResponse().setResponseCode(204)) }
+      repeat(2) { server.enqueue(MockResponse().setResponseCode(204)) }
+      server.enqueue(promptAdmission("ses_1", "msg_fixed", "Fix it"))
       val api = api(server)
       api.send(Session("ses_1", "/repo", "Task", 0), "Fix it", "build", ModelChoice("openai", "gpt", "GPT", "high"),
         inline = listOf(InlineFile("a.png", "image/png", "data:image/png;base64,AAA=")), id = "msg_fixed")
@@ -85,8 +126,9 @@ class OpenCodeApiTest {
 
   @Test fun defaultVariantIsOmittedFromTheModelReference() = runBlocking {
     MockWebServer().use { server ->
-      repeat(2) { server.enqueue(MockResponse().setResponseCode(204)) }
-      api(server).send(Session("ses_1", "/repo", "Task", 0), "hello", null, ModelChoice("openai", "gpt", "GPT"))
+      server.enqueue(MockResponse().setResponseCode(204))
+      server.enqueue(promptAdmission("ses_1", "msg_model", "hello"))
+      api(server).send(Session("ses_1", "/repo", "Task", 0), "hello", null, ModelChoice("openai", "gpt", "GPT"), id = "msg_model")
       server.takeRequest() // POST /model
       val prompt = server.takeRequest()
       val model = JSONObject(prompt.body.readUtf8()).getJSONObject("metadata").getJSONObject("model")
@@ -96,10 +138,23 @@ class OpenCodeApiTest {
 
   @Test fun followingTheSessionSelectionSendsOnlyThePrompt() = runBlocking {
     MockWebServer().use { server ->
-      server.enqueue(MockResponse().setResponseCode(200).setBody("""{"data":{}}"""))
-      api(server).send(Session("ses_1", "/repo", "Task", 0), "hello", null, null)
+      server.enqueue(promptAdmission("ses_1", "msg_hello", "expanded hello"))
+      api(server).send(Session("ses_1", "/repo", "Task", 0), "hello", null, null, id = "msg_hello")
       assertEquals("/api/session/ses_1/prompt", server.takeRequest().requestUrl?.encodedPath)
       assertEquals(1, server.requestCount)
+    }
+  }
+
+  @Test fun missingOrUnrelatedPromptReceiptLeavesAdmissionUnknown() = runBlocking {
+    MockWebServer().use { server ->
+      val client = api(server)
+      for (receipt in listOf(MockResponse().setResponseCode(204), promptAdmission("other", "msg_sent", "hello"),
+        promptAdmission("ses_1", "msg_other", "hello"))) {
+        server.enqueue(receipt)
+        val failure = runCatching { client.send(Session("ses_1", "/repo", "T", 0), "hello", id = "msg_sent") }.exceptionOrNull()
+        assertEquals("delivery/unknown", (failure as ApiException).code)
+      }
+      assertEquals(3, server.requestCount)
     }
   }
 
@@ -110,9 +165,10 @@ class OpenCodeApiTest {
       assertEquals(1, server.requestCount)
     }
     MockWebServer().use { server ->
-      server.enqueue(MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST))
+      server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
       server.enqueue(MockResponse().setResponseCode(409).setBody("""{"message":"Prompt message ID conflicts"}"""))
-      api(server).send(Session("ses_1", "/repo", "T", 0), "x", null, null, id = "msg_same")
+      val error = runCatching { api(server).send(Session("ses_1", "/repo", "T", 0), "x", null, null, id = "msg_same") }.exceptionOrNull()
+      assertEquals(409, (error as ApiException).status)
       val first = JSONObject(server.takeRequest().body.readUtf8()).getString("id")
       val second = JSONObject(server.takeRequest().body.readUtf8()).getString("id")
       assertEquals("msg_same", first); assertEquals(first, second)
@@ -313,32 +369,31 @@ class OpenCodeApiTest {
     }
   }
 
-  /** Without a readable document the baseline still offers archiving, because every 2.1+ release has it. */
-  @Test fun archivingStaysAvailableWhenTheDocumentCannotBeRead() = runBlocking {
+  @Test fun archivingIsUnavailableUntilTheServerDocumentsIt() = runBlocking {
     MockWebServer().use { server ->
       server.enqueue(MockResponse().setResponseCode(404))
-      server.enqueue(MockResponse().setResponseCode(204))
       val api = api(server)
-      api.discoverCapabilities(); server.takeRequest()
-      api.setArchived(Session("ses_1", "/repo", "Old", 0), true)
-      val archive = server.takeRequest()
-      assertEquals("PATCH", archive.method); assertEquals("/api/session/ses_1", archive.requestUrl?.encodedPath)
-      assertEquals(true, JSONObject(archive.body.readUtf8()).getBoolean("archived"))
+      assertNull(api.discoverCapabilities().archive)
+      val error = runCatching { api.setArchived(Session("ses_1", "/repo", "Old", 0), true) }.exceptionOrNull()
+      assertEquals(501, (error as ApiException).status)
+      assertEquals("/openapi.json", server.takeRequest().requestUrl?.encodedPath)
+      assertEquals(1, server.requestCount)
     }
   }
 
-  @Test fun anUnreadableDocumentFallsBackToTheCurrentContract() = runBlocking {
+  @Test fun anUnreadableDocumentRetainsOnlyKnownBaselineOperations() = runBlocking {
     MockWebServer().use { server ->
       server.enqueue(MockResponse().setResponseCode(404))
-      repeat(2) { server.enqueue(MockResponse().setResponseCode(204)) }
+      server.enqueue(MockResponse().setBody("""[{"id":"p1","canonical":"/repo","name":"Repo"}]"""))
       val api = api(server)
-      assertEquals(ApiCapabilities.BASELINE, api.discoverCapabilities())
-      server.takeRequest()
-      api.renameSession(Session("ses_1", "/repo", "Old", 0), "New")
-      val rename = server.takeRequest()
-      assertEquals("PATCH", rename.method); assertEquals("/api/session/ses_1", rename.requestUrl?.encodedPath)
-      api.unrevert(Session("ses_1", "/repo", "Old", 0))
-      assertEquals("DELETE", server.takeRequest().method)
+      assertEquals(ApiCapabilities.UNKNOWN_NATIVE, api.discoverCapabilities())
+      val session = Session("ses_1", "/repo", "Old", 0)
+      assertEquals(501, (runCatching { api.renameSession(session, "New") }.exceptionOrNull() as ApiException).status)
+      assertEquals(501, (runCatching { api.unrevert(session) }.exceptionOrNull() as ApiException).status)
+      assertEquals(listOf("/repo"), api.projects().map(Project::directory))
+      assertEquals("/openapi.json", server.takeRequest().requestUrl?.encodedPath)
+      assertEquals("/api/project", server.takeRequest().requestUrl?.encodedPath)
+      assertEquals(2, server.requestCount)
     }
   }
 
@@ -560,8 +615,8 @@ class OpenCodeApiTest {
    */
   @Test fun promptMetadataRecordsTheModelUnderModelID() = runBlocking {
     MockWebServer().use { server ->
-      server.enqueue(MockResponse().setResponseCode(200).setBody("""{"data":{}}"""))
-      api(server).send(Session("ses_1", "/repo", "T", 0), "hi", agent = "build",
+      server.enqueue(promptAdmission("ses_1", "msg_model", "hi", "queue"))
+      api(server).send(Session("ses_1", "/repo", "T", 0), "hi", agent = "build", id = "msg_model",
         model = ModelChoice("anthropic", "claude-x", "Claude X", variant = "high"), delivery = Delivery.QUEUE)
       val request = server.takeRequest()
       assertEquals("/api/session/ses_1/prompt", request.requestUrl?.encodedPath)
@@ -597,27 +652,232 @@ class OpenCodeApiTest {
     }
   }
 
-  /**
-   * There is no in-place edit upstream: cancelling and re-admitting is the official semantic, so the
-   * attachments already resolved on the server must travel with the replacement.
-   */
-  @Test fun editingAQueuedPromptCancelsThenReAdmitsWithTheOriginalFiles() = runBlocking {
+  @Test fun editingRetainsResolvedImagesSelectionsAndContextBeforeCancelling() = runBlocking {
     MockWebServer().use { server ->
-      server.enqueue(MockResponse().setBody("""{"data":[{"id":"msg_9","type":"user","delivery":"queue",
-        "time":{"created":1},"payload":{"text":"old","files":[{"uri":"file:///repo/a.png","name":"a.png"}]}}]}"""))
-      server.enqueue(MockResponse().setResponseCode(204))
-      server.enqueue(MockResponse().setResponseCode(200).setBody("""{"data":{}}"""))
-      assertTrue(api(server).updateQueue("ses_1", "msg_9", QueueAction.Edit("new text")))
-      assertEquals("/api/session/ses_1/inbox", server.takeRequest().requestUrl?.encodedPath)
-      val cancel = server.takeRequest()
-      assertEquals("DELETE", cancel.method); assertEquals("/api/session/ses_1/inbox/msg_9", cancel.requestUrl?.encodedPath)
+      val edit = QueueAction.Edit("new @image")
+      val client = api(server)
+      server.enqueue(promptFileContract(supportsSource = true))
+      assertTrue(client.discoverCapabilities().promptFileSource)
+      assertEquals("/openapi.json", server.takeRequest().path)
+      server.queueConfirmedCancellation(queuedFileReference)
+      server.enqueue(queueReceipt(edit))
+      assertTrue(client.updateQueue("ses_1", "msg_9", edit))
+      assertEquals(listOf(
+        "GET /api/session/ses_1/inbox", "GET /api/session/ses_1/message/msg_9", "DELETE /api/session/ses_1/inbox/msg_9",
+        "GET /api/session/ses_1/inbox", "GET /api/session/ses_1/message/msg_9"
+      ), List(5) { server.takeRequest().let { "${it.method} ${it.path}" } })
       val readmit = server.takeRequest()
       assertEquals("POST", readmit.method); assertEquals("/api/session/ses_1/prompt", readmit.requestUrl?.encodedPath)
       val body = JSONObject(readmit.body.readUtf8())
-      assertEquals("new text", body.str("text"))
+      assertEquals("context new @image", body.str("text"))
       assertEquals("queue", body.str("delivery"))
-      assertEquals("file:///repo/a.png", body.arr("files").objects().single().str("uri"))
+      assertEquals(edit.replacementId, body.str("id"))
+      assertEquals("new @image", body.obj("metadata").str("displayText"))
+      assertEquals("build", body.obj("metadata").str("agent"))
+      assertEquals("model", body.obj("metadata").obj("model").str("modelID"))
+      assertEquals("repo", body.arr("agents").getJSONObject(0).str("name"))
+      assertEquals("skill_x", body.arr("skills").getJSONObject(0).str("id"))
+      val file = body.arr("files").getJSONObject(0)
+      assertEquals("data:image/png;base64,AAA=", file.str("uri"))
+      assertEquals("a.png", file.str("name"))
+      assertEquals("file:///repo/a.png", file.obj("source").str("uri"))
+      assertEquals(4, file.obj("mention").getInt("start"))
+      assertEquals("@image", file.obj("mention").str("text"))
+
+      val originalMessage = JSONObject(queuedFileReference).arr("data").getJSONObject(0).toInboxMessage()!!
+      val originalRow = TranscriptRows.build(listOf(originalMessage)).single { it.key == "user:msg_9" }
+      assertEquals("old @image", originalRow.text)
+      assertEquals("data:image/png;base64,AAA=", originalRow.attachments.single().url)
     }
   }
+
+  @Test fun olderNativeServerAcceptsInlineBytesAndPreservesAnUnrepresentableFileReference() = runBlocking {
+    MockWebServer().use { server ->
+      val client = api(server)
+      server.enqueue(promptFileContract(supportsSource = false))
+      assertFalse(client.discoverCapabilities().promptFileSource)
+      server.takeRequest()
+      server.enqueue(MockResponse().setBody(queuedFileReference))
+      val failure = runCatching { client.updateQueue("ses_1", "msg_9", QueueAction.Edit("new @image")) }.exceptionOrNull()
+      assertEquals(422, (failure as ApiException).status)
+      assertEquals("GET", server.takeRequest().method)
+
+      val edit = QueueAction.Edit("new @image")
+      server.queueConfirmedCancellation()
+      server.enqueue(queueReceipt(edit))
+      assertTrue(client.updateQueue("ses_1", "msg_9", edit))
+      repeat(5) { server.takeRequest() }
+      val input = JSONObject(server.takeRequest().body.readUtf8()).arr("files").getJSONObject(0)
+      assertEquals("data:image/png;base64,AAA=", input.str("uri"))
+      assertFalse(input.has("source"))
+    }
+  }
+
+  private fun promptFileContract(supportsSource: Boolean): MockResponse {
+    val source = if (supportsSource) ""","source":{"type":"object"}""" else ""
+    return MockResponse().setBody("""
+      {"paths":{"/api/session/{sessionID}/prompt":{"post":{"requestBody":{"content":{"application/json":{"schema":{
+        "properties":{"files":{"type":"array","items":{"${'$'}ref":"#/components/schemas/PromptInput.FileAttachment"}}}
+      }}}}}}},"components":{"schemas":{"PromptInput.FileAttachment":{
+        "type":"object","properties":{"uri":{"type":"string"}$source},"required":["uri"],"additionalProperties":false
+      }}}}
+    """.trimIndent())
+  }
+
+  @Test fun rejectedCancelLeavesTheOriginalEditableAndPreservesTheHttpError() = runBlocking {
+    MockWebServer().use { server ->
+      server.enqueue(MockResponse().setBody(queuedOriginal))
+      server.enqueue(noOriginalMessage())
+      server.enqueue(MockResponse().setResponseCode(401).setBody("""{"message":"sign in again"}"""))
+      val edit = QueueAction.Edit("new @image")
+      val failure = runCatching { api(server).updateQueue("ses_1", "msg_9", edit) }.exceptionOrNull()
+      assertEquals(401, (failure as ApiException).status)
+      assertNull(edit.replacement)
+      assertEquals(3, server.requestCount)
+    }
+  }
+
+  @Test fun originalPromotionBeforeOrDuringCancellationNeverAdmitsAReplacement() = runBlocking {
+    for (alreadyDelivered in listOf(true, false)) MockWebServer().use { server ->
+      if (!alreadyDelivered) {
+        server.enqueue(MockResponse().setBody(queuedOriginal))
+        server.enqueue(noOriginalMessage())
+        server.enqueue(MockResponse().setResponseCode(204))
+      }
+      server.enqueue(MockResponse().setBody("""{"data":[]}"""))
+      server.enqueue(MockResponse().setBody("""{"data":{"id":"msg_9","type":"user","text":"old @image"}}"""))
+      val edit = QueueAction.Edit("new @image")
+      val failure = runCatching { api(server).updateQueue("ses_1", "msg_9", edit) }.exceptionOrNull()
+      assertTrue(failure?.message.orEmpty().contains("原消息已进入会话"))
+      assertEquals(if (alreadyDelivered) 2 else 5, server.requestCount)
+      val methods = List(server.requestCount) { server.takeRequest().method }
+      assertFalse(methods.contains("POST"))
+    }
+  }
+
+  @Test fun lostCancellationReceiptReconcilesWithoutAnotherWrite() = runBlocking {
+    MockWebServer().use { server ->
+      server.enqueue(MockResponse().setBody(queuedOriginal))
+      server.enqueue(noOriginalMessage())
+      server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+      repeat(2) {
+        server.enqueue(MockResponse().setBody("""{"data":[]}"""))
+        server.enqueue(noOriginalMessage())
+      }
+      val client = api(server)
+      val edit = QueueAction.Edit("new @image")
+      repeat(2) {
+        val failure = runCatching { client.updateQueue("ses_1", "msg_9", edit) }.exceptionOrNull()
+        assertTrue(failure?.message.orEmpty().contains("无法确认原消息已撤回"))
+      }
+      assertEquals(7, server.requestCount)
+      assertEquals(listOf("DELETE"), List(server.requestCount) { server.takeRequest().method }.filter { it != "GET" })
+      assertNotNull(edit.replacement)
+    }
+  }
+
+  @Test fun failedReadmissionRetainsPreparedReplacementForExplicitRetry() = runBlocking {
+    MockWebServer().use { server ->
+      val edit = QueueAction.Edit("new @image")
+      server.queueConfirmedCancellation()
+      server.enqueue(MockResponse().setResponseCode(503))
+      server.enqueue(queueReceipt(edit))
+      val client = api(server)
+      val error = runCatching { client.updateQueue("ses_1", "msg_9", edit) }.exceptionOrNull()
+      assertEquals(503, (error as ApiException).status)
+      assertEquals("data:image/png;base64,AAA=", edit.replacement?.body?.arr("files")?.getJSONObject(0)?.str("uri"))
+      assertTrue(client.updateQueue("ses_1", "msg_9", edit))
+      assertEquals(7, server.requestCount)
+      repeat(5) { server.takeRequest() }
+      val first = server.takeRequest()
+      val second = server.takeRequest()
+      assertEquals(first.path, second.path)
+      assertEquals(first.body.readUtf8(), second.body.readUtf8())
+    }
+  }
+
+  @Test fun lostPromptReceiptRetriesOneIdAndPreservesAConflict() = runBlocking {
+    for (conflict in listOf(false, true)) MockWebServer().use { server ->
+      val edit = QueueAction.Edit("new @image")
+      server.queueConfirmedCancellation()
+      server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+      server.enqueue(if (conflict) MockResponse().setResponseCode(409) else queueReceipt(edit))
+      val result = runCatching { api(server).updateQueue("ses_1", "msg_9", edit) }
+      if (conflict) assertEquals(409, (result.exceptionOrNull() as ApiException).status)
+      else assertTrue(result.getOrThrow())
+      assertEquals(7, server.requestCount)
+      repeat(5) { server.takeRequest() }
+      val first = server.takeRequest()
+      val second = server.takeRequest()
+      assertEquals(first.path, second.path)
+      assertEquals(first.body.readUtf8(), second.body.readUtf8())
+    }
+  }
+
+  @Test fun invalidOriginalIsRejectedBeforeCancel() = runBlocking {
+    MockWebServer().use { server ->
+      server.enqueue(MockResponse().setBody(queuedOriginal.replace("AAA=", "invalid!")))
+      val error = runCatching { api(server).updateQueue("ses_1", "msg_9", QueueAction.Edit("new @image")) }.exceptionOrNull()
+      assertEquals(422, (error as ApiException).status)
+      assertEquals(1, server.requestCount)
+    }
+  }
+
+  @Test fun missingReceiptRequiresFullContentInInboxOrHistory() = runBlocking {
+    for (inHistory in listOf(false, true)) {
+      for (differentBytes in listOf(false, true)) MockWebServer().use { server ->
+        val edit = QueueAction.Edit("new @image")
+        val original = JSONObject(queuedOriginal).arr("data").getJSONObject(0)
+        val payload = original.getJSONObject("payload")
+        payload.put("text", "context new @image")
+        payload.getJSONObject("metadata").put("displayText", edit.text)
+        if (differentBytes) payload.getJSONArray("files").getJSONObject(0).put("data", "AAE=")
+        original.put("id", edit.replacementId)
+        server.queueConfirmedCancellation()
+        server.enqueue(MockResponse().setBody("""{"data":{}}"""))
+        if (inHistory) {
+          server.enqueue(MockResponse().setBody("""{"data":[]}"""))
+          payload.put("id", edit.replacementId).put("type", "user")
+          server.enqueue(MockResponse().setBody(JSONObject().put("data", payload).toString()))
+        } else {
+          server.enqueue(MockResponse().setBody("""{"data":[$original]}"""))
+        }
+        val result = runCatching { api(server).updateQueue("ses_1", "msg_9", edit) }
+        if (differentBytes) assertEquals("delivery/unknown", (result.exceptionOrNull() as ApiException).code)
+        else assertTrue(result.getOrThrow())
+        assertEquals(if (inHistory) 8 else 7, server.requestCount)
+      }
+    }
+  }
+
+  private fun MockWebServer.queueConfirmedCancellation(original: String = queuedOriginal) {
+    enqueue(MockResponse().setBody(original))
+    enqueue(noOriginalMessage())
+    enqueue(MockResponse().setResponseCode(204))
+    enqueue(MockResponse().setBody("""{"data":[]}"""))
+    enqueue(noOriginalMessage())
+  }
+
+  private fun noOriginalMessage() = MockResponse().setResponseCode(404).setBody(
+    """{"_tag":"MessageNotFoundError","sessionID":"ses_1","messageID":"msg_9","message":"message not found"}"""
+  )
+
+  private fun queueReceipt(edit: QueueAction.Edit) = MockResponse().setBody(
+    """{"data":{"id":"${edit.replacementId}","sessionID":"ses_1","type":"user","delivery":"queue","time":{"created":2},
+      "payload":{"text":"context new @image"}}}"""
+  )
+
+  private val queuedFileReference: String get() = queuedOriginal.replace(
+    """{"type":"inline"}""", """{"type":"uri","uri":"file:///repo/a.png"}"""
+  )
+
+  private val queuedOriginal = """
+    {"data":[{"id":"msg_9","sessionID":"ses_1","type":"user","delivery":"queue","time":{"created":1},
+      "payload":{"text":"context old @image",
+        "metadata":{"displayText":"old @image","agent":"build","model":{"providerID":"openai","modelID":"model"}},
+        "files":[{"data":"AAA=","mime":"image/png","source":{"type":"inline"},"name":"a.png",
+          "mention":{"start":4,"end":10,"text":"@image"}}],
+        "agents":[{"name":"repo"}],"skills":[{"id":"skill_x","name":"skill","text":"skill contents"}]}}]}
+  """.trimIndent()
 
 }

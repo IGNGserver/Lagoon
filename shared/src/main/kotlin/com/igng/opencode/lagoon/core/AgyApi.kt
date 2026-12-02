@@ -2,6 +2,7 @@ package com.igng.opencode.lagoon.core
 
 import java.io.IOException
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -59,7 +60,7 @@ class AgyApi(
     open = { endpoint, args, onItem, onClosed -> transport.terminalOpen(endpoint, args, onItem, onClosed) },
     ownerClosed = { isClosed }
   ) }
-  private data class PendingPermission(val wireId: Any, val sessionId: String, val params: JSONObject)
+  private data class PendingPermission(val wireId: Any, val sessionId: String, val properties: JSONObject)
   private data class PendingQuestion(val wireId: Any, val sessionId: String, val form: JSONObject)
 
   override val isClosed: Boolean get() = closed || transport.isClosed
@@ -91,11 +92,11 @@ class AgyApi(
       }
     }
   }
-  private suspend fun rpc(method: String, params: JSONObject): JSONObject {
+  private suspend fun <T> authenticatedCall(call: suspend () -> T): T {
     startCollector()
-    return try { transport.call(method, params) }
+    return try { call() }
     catch (error: ApiException) {
-      if (error.status == -32000 && error.message.orEmpty().contains("auth", ignoreCase = true)) {
+      if (error.status == -32000) {
         if (providerId == "antigravity")
           throw ApiException(401, "开发机上的 Antigravity 尚未登录，请在开发机运行 agy acp --login")
         throw ApiException(401, "开发机上的 $healthLabel 尚未登录或未就绪")
@@ -103,6 +104,16 @@ class AgyApi(
       throw error
     }
   }
+  private suspend fun rpc(method: String, params: JSONObject): JSONObject =
+    authenticatedCall { transport.call(method, params) }
+
+  private suspend fun initialize() = authenticatedCall { transport.initialize() }
+  private fun agentCapabilities() = transport.initialization?.optJSONObject("agentCapabilities")
+  private fun canListSessions() = agentCapabilities()?.optJSONObject("sessionCapabilities")?.optJSONObject("list") != null
+  private fun hasNativeAdditionalDirectories() =
+    agentCapabilities()?.optJSONObject("sessionCapabilities")?.optJSONObject("additionalDirectories") != null
+  private fun canLoadSession() = agentCapabilities()?.opt("loadSession") == true
+  private fun canSendImages() = agentCapabilities()?.optJSONObject("promptCapabilities")?.opt("image") == true
   private fun event(sessionId: String, type: String, payload: JSONObject = JSONObject()) {
     val item = ServerEvent("agy:${sequence.incrementAndGet()}", sessions[sessionId]?.directory.orEmpty(), type,
       payload.put("sessionID", sessionId), System.currentTimeMillis())
@@ -112,19 +123,17 @@ class AgyApi(
     }
   }
   override fun capabilities() = ApiCapabilities(deleteSession = false, fileBrowser = transport.filesAvailable,
-    fileSearch = false, fileReferences = true, terminal = transport.terminalAvailable)
-  override suspend fun discoverCapabilities(): ApiCapabilities { transport.discoverCapabilities(); return capabilities() }
+    fileSearch = false, fileReferences = true, terminal = transport.terminalAvailable, imageInput = canSendImages())
+  override suspend fun discoverCapabilities(): ApiCapabilities { initialize(); return capabilities() }
   override suspend fun health(): String {
-    startCollector()
-    try { transport.health() }
-    catch (error: ApiException) {
-      if (error.status == -32000 && error.message.orEmpty().let { it.contains("auth", ignoreCase = true) || it.contains("login", ignoreCase = true) }) {
-        if (providerId == "antigravity") throw ApiException(401, "开发机上的 Antigravity 尚未登录，请在开发机运行 agy acp --login")
-        throw ApiException(401, "开发机上的 $healthLabel 尚未登录或未就绪")
-      }
-      throw error
-    }
+    initialize()
+    if (!canListSessions()) return "$healthLabel · 已握手，未提供历史列表"
+    rpc("session/list", JSONObject())
     return healthLabel
+  }
+  override suspend fun healthAfterCatalog(): String {
+    initialize()
+    return if (canListSessions()) healthLabel else "$healthLabel · 已握手，未提供历史列表"
   }
   private fun objects(value: JSONObject, key: String): List<JSONObject> {
     val array = value.optJSONArray(key) ?: throw ApiException(502, "AGY 响应缺少 $key")
@@ -144,10 +153,7 @@ class AgyApi(
   private fun timestamp(value: String): Long = runCatching { Instant.parse(value).toEpochMilli() }.getOrDefault(0)
   private fun parseSession(value: JSONObject): Session {
     val id = value.str("sessionId").ifBlank { value.str("id") }
-    // ACP implementations report a workspace either as a filesystem path or as a file:// URI. A
-    // percent-encoded path is still a valid absolute path, so it used to pass validation untouched
-    // and every workspace label showed %E4%B8%AD... instead of the folder's name.
-    val cwd = AgyPath.decode(value.str("cwd").ifBlank { value.str("path") })
+    val cwd = AgyPath.fromProtocol(value.str("cwd").ifBlank { value.str("path") })
     if (!validSessionId(id) || !validPath(cwd) || cwd.length > 4096 || cwd.any(Char::isISOControl))
       throw ApiException(502, "AGY 会话缺少有效身份或工作目录")
     val old = sessions[id]
@@ -156,64 +162,103 @@ class AgyApi(
       projectId = "$projectPrefix:cwd:$cwd", created = old?.created ?: 0)
   }
   override suspend fun rootSessionsPage(directory: String?, cursor: String?, size: Int): ApiPage<Session> {
-    val requested = directory?.takeIf { it.isNotBlank() }?.let(AgyPath::decode)
+    val requested = directory?.takeIf { it.isNotBlank() }
+    initialize()
+    if (!canListSessions()) {
+      val known = if (cursor != null) emptyList() else sessions.values
+        .filter { requested == null || sameWorkspace(it.directory, requested) }
+        .sortedWith(sessionActivityOrder)
+      return ApiPage(known, null)
+    }
+    val nativeAdditionalDirectories = hasNativeAdditionalDirectories()
     val params = JSONObject()
-    if (requested != null) params.put("cwd", requested)
+    // The list filter addresses cwd. Additional roots are matched from SessionInfo on each page.
+    if (requested != null && !nativeAdditionalDirectories) params.put("cwd", requested)
     if (!cursor.isNullOrBlank()) params.put("cursor", cursor)
-    val response = rpc("session/list", params)
+    val listed = rpc("session/list", params)
     // Some AGY versions return a global page even when cwd was supplied. Preserve
     // the server cursor and check every Host-reported workspace, not only its first.
-    if (requested != null && response.opt("_lagoonWorkspaceLookupComplete") == false)
-      throw ApiException(502, "无法确认 AGY 会话的全部工作目录，请检查开发机的 Python 3 与 AGY 目录数据库")
+    val needsLegacyLookup = requested != null && providerId == "antigravity" && !nativeAdditionalDirectories &&
+      objects(listed, "sessions").any { !sameWorkspace(parseSession(it).directory, requested) }
+    val response = if (needsLegacyLookup) transport.enrichWorkspaceCatalog(listed) else listed
+    val notice = if (requested != null && response.opt("_lagoonWorkspaceLookupComplete") == false)
+      INCOMPLETE_WORKSPACES else null
     val rows = objects(response, "sessions").mapNotNull { value ->
       val parsed = parseSession(value)
-      val raw = value.optJSONArray("_lagoonWorkspaces")
-      val locations = if (raw == null) listOf(parsed.directory) else {
-        if (raw.length() > 64) throw ApiException(502, "AGY 会话工作目录超过上限")
-        (0 until raw.length()).map { index ->
-          val decoded = AgyPath.decode((raw.opt(index) as? String).orEmpty())
-          decoded.takeIf { validPath(it) && it.length <= 4096 && it.none(Char::isISOControl) }
-            ?: throw ApiException(502, "AGY 会话工作目录无效")
-        }.distinct().ifEmpty { listOf(parsed.directory) }
-      }
+      val native = if (nativeAdditionalDirectories)
+        workspacePaths(value.optJSONArray("additionalDirectories"), AgyPath::fromProtocol) else emptyList()
+      val legacy = if (needsLegacyLookup) workspacePaths(value.optJSONArray("_lagoonWorkspaces")) { it } else emptyList()
+      val locations = (listOf(parsed.directory) + native + legacy).distinct()
       sessionDirectories[parsed.id] = locations
       val selected = if (requested == null) {
-        sessions[parsed.id]?.directory?.takeIf { previous -> locations.any { normalizedDirectory(it) == normalizedDirectory(previous) } }
-          ?: locations.firstOrNull { normalizedDirectory(it) == normalizedDirectory(parsed.directory) }
-          ?: locations.firstOrNull()
-          ?: parsed.directory
-      } else locations.firstOrNull { normalizedDirectory(it) == normalizedDirectory(requested) } ?: return@mapNotNull null
+        sessions[parsed.id]?.directory?.takeIf { previous -> locations.any { sameWorkspace(it, previous) } } ?: parsed.directory
+      } else locations.firstOrNull { sameWorkspace(it, requested) } ?: return@mapNotNull null
       parsed.copy(directory = selected, projectId = "$projectPrefix:cwd:$selected")
     }
     rows.forEach { sessions[it.id] = it }
     val next = response.optString("nextCursor").takeIf { it.isNotBlank() && it != "null" }
-    return ApiPage(rows, next)
+    return ApiPage(rows, next, notice)
   }
-  override suspend fun projects(): List<Project> {
+  private fun workspacePaths(raw: JSONArray?, path: (String) -> String): List<String> {
+    if (raw == null) return emptyList()
+    if (raw.length() > 64) throw ApiException(502, "$healthLabel 会话工作目录超过上限")
+    return (0 until raw.length()).map { index ->
+      val value = path((raw.opt(index) as? String).orEmpty())
+      value.takeIf { validPath(it) && it.length <= 4096 && it.none(Char::isISOControl) }
+        ?: throw ApiException(502, "$healthLabel 会话工作目录无效")
+    }
+  }
+  private fun sameWorkspace(first: String, second: String): Boolean {
+    val a = first.trimEnd('/')
+    val b = second.trimEnd('/')
+    return if (first.startsWith('/') || second.startsWith('/')) a == b else
+      a.replace('\\', '/').trimEnd('/').equals(b.replace('\\', '/').trimEnd('/'), ignoreCase = true)
+  }
+  override suspend fun projects(): List<Project> = projectsForDisplay(rootSessionsPage())
+  override suspend fun projectsForDisplay(firstPage: ApiPage<Session>): List<Project> = displayProjectCatalog(firstPage).projects
+  override suspend fun displayProjectCatalog(firstPage: ApiPage<Session>): DisplayProjectCatalog {
     val dirs = linkedMapOf<String, Project>()
-    var cursor: String? = null
+    val legacyIds = linkedSetOf<String>()
+    val requiresLegacy = providerId == "antigravity" && !hasNativeAdditionalDirectories()
+    var notice = firstPage.notice
+    fun addProject(directory: String) {
+      dirs.putIfAbsent(directory, Project("$projectPrefix:cwd:$directory", directory,
+        directory.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { directory }))
+    }
+    var page = firstPage
     val seen = mutableSetOf<String>()
-    do {
-      val page = rootSessionsPage(null, cursor, 100)
-      page.items.forEach { session -> (sessionDirectories[session.id] ?: listOf(session.directory)).forEach { directory ->
-        dirs.putIfAbsent(directory, Project("$projectPrefix:cwd:$directory", directory,
-          directory.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { directory }))
-      } }
-      cursor = page.next
-      if (cursor != null && !seen.add(cursor!!)) throw ApiException(502, "AGY 会话分页游标重复")
+    while (true) {
+      page.items.forEach { session ->
+        (sessionDirectories[session.id] ?: listOf(session.directory)).forEach(::addProject)
+        if (requiresLegacy && session.id !in legacyIds) {
+          if (legacyIds.size < 2_000) legacyIds.add(session.id) else notice = INCOMPLETE_WORKSPACES
+        }
+      }
+      val cursor = page.next ?: break
+      if (!seen.add(cursor)) throw ApiException(502, "AGY 会话分页游标重复")
       if (seen.size > 100) throw ApiException(502, "AGY 会话目录分页超过上限")
-    } while (cursor != null)
-    return dirs.values.toList()
+      page = rootSessionsPage(cursor = cursor)
+    }
+    if (legacyIds.isNotEmpty()) {
+      val rows = JSONArray(legacyIds.map { JSONObject().put("sessionId", it) })
+      val supplemented = transport.enrichWorkspaceCatalog(JSONObject().put("sessions", rows))
+      if (supplemented.opt("_lagoonWorkspaceLookupComplete") == false) notice = INCOMPLETE_WORKSPACES
+      objects(supplemented, "sessions").forEach { row ->
+        workspacePaths(row.optJSONArray("_lagoonWorkspaces")) { it }.forEach(::addProject)
+      }
+    }
+    return DisplayProjectCatalog(dirs.values.toList(), notice)
   }
   override suspend fun projectAt(directory: String): Project? {
-    val decoded = AgyPath.decode(directory)
-    if (!validPath(decoded) || decoded.any(Char::isISOControl)) throw ApiException(400, "请选择有效的绝对工作目录")
-    val canonical = transport.verifyDirectory(decoded)
+    if (!validPath(directory) || directory.any(Char::isISOControl)) throw ApiException(400, "请选择有效的绝对工作目录")
+    val canonical = transport.verifyDirectory(directory)
     if (!validPath(canonical)) throw ApiException(502, "AGY 未确认有效工作目录")
     return Project("$projectPrefix:cwd:$canonical", canonical, canonical.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { canonical })
   }
   override suspend fun session(id: String): Session {
     sessions[id]?.let { return it }
+    initialize()
+    if (!canListSessions()) throw ApiException(501, "当前 $healthLabel 未提供历史会话列表")
     var cursor: String? = null
     val seen = mutableSetOf<String>()
     do {
@@ -235,15 +280,28 @@ class AgyApi(
     transport.subscribe(id)
     return session
   }
-  private suspend fun load(id: String) {
+  private suspend fun load(id: String, knownSession: Session? = null) {
     val lock = sessionLocks.computeIfAbsent(id) { Mutex() }
     lock.withLock {
       if (id in loaded || id in active) return
-      val session = session(id)
+      initialize()
+      if (!canLoadSession()) throw ApiException(501, "当前 $healthLabel 未提供历史重放；仍可新建会话")
+      val session = if (knownSession == null ||
+        (hasNativeAdditionalDirectories() && canListSessions() && id !in sessionDirectories.keys)) session(id)
+      else knownSession
+      require(session.id == id && validPath(session.directory)) { "ACP 历史会话身份或工作目录无效" }
+      sessions[id] = session
       synchronized(stateLock) { replaying.add(id); liveDuringReplay[id] = ReplayBuffer(); histories[id] = mutableListOf(); lastKind.remove(id) }
       try {
         transport.subscribe(id)
-        val response = rpc("session/load", JSONObject().put("sessionId", id).put("cwd", session.directory).put("mcpServers", JSONArray()))
+        // The visible project can be a secondary root. ACP load requires the original cwd and
+        // treats omitted additionalDirectories as an empty active root set.
+        val params = JSONObject().put("sessionId", id).put("mcpServers", JSONArray())
+        val roots = sessionDirectories[id].orEmpty()
+        params.put("cwd", roots.firstOrNull() ?: session.directory)
+        if (hasNativeAdditionalDirectories() && roots.size > 1)
+          params.put("additionalDirectories", JSONArray(roots.drop(1)))
+        val response = rpc("session/load", params)
         transport.syncEvents()
         response.optJSONArray("configOptions")?.let { config[id] = it }
         loaded.add(id)
@@ -256,6 +314,14 @@ class AgyApi(
   }
   override suspend fun messagesPage(id: String, cursor: String?, size: Int): ApiPage<Message> {
     load(id)
+    return historyPage(id, cursor, size)
+  }
+  override suspend fun messageRecords(session: Session, cursor: String?, size: Int): ApiPage<MessageRecord> {
+    load(session.id, session)
+    val page = historyPage(session.id, cursor, size)
+    return ApiPage(page.items.map { MessageRecord(it, null) }, page.next)
+  }
+  private fun historyPage(id: String, cursor: String?, size: Int): ApiPage<Message> {
     val all = synchronized(stateLock) { histories[id]?.toList().orEmpty() }
     val end = cursor?.toIntOrNull()?.coerceIn(0, all.size) ?: all.size
     val start = (end - size.coerceIn(1, 200)).coerceAtLeast(0)
@@ -267,6 +333,10 @@ class AgyApi(
   // but presenting that subset as the server's complete set would falsely settle
   // work started by another client or a previous connection.
   override suspend fun activeSessions(): Set<String> = throw ApiException(501, "$healthLabel 未提供完整的活动会话清单")
+  override suspend fun readActivity(tracked: Map<String, TaskState>): ActivityRead {
+    val observed = active.toSet()
+    return ActivityRead(observed, if (observed.isEmpty()) ActivityScope.UNAVAILABLE else ActivityScope.OBSERVED)
+  }
   override suspend fun shells(directory: String): List<ShellJob> = unsupported()
   private fun terminalScope(scope: TerminalScope): TerminalScope.Session {
     val target = scope as? TerminalScope.Session ?: throw ApiException(400, "AGY 终端必须指定原会话")
@@ -291,21 +361,27 @@ class AgyApi(
   override suspend fun compact(session: Session): Unit = unsupported()
   override suspend fun revert(session: Session, messageId: String): Unit = unsupported()
   override suspend fun unrevert(session: Session): Unit = unsupported()
-  override suspend fun abort(session: Session) {
-    if (session.id !in active) throw ApiException(409, "没有已确认运行的 $healthLabel 轮次")
+  override suspend fun abort(session: Session): StopResult {
+    if (session.id !in active) return StopResult.NOT_INTERRUPTED
     transport.notify("session/cancel", JSONObject().put("sessionId", session.id))
     requests.entries.filter { it.value.sessionId == session.id }.forEach { (id, pending) ->
-      if (requests.remove(id, pending)) runCatching { transport.respond(pending.wireId, JSONObject().put("outcome", JSONObject().put("outcome", "cancelled"))) }
+      if (requests.remove(id, pending)) {
+        permissionSettled(id, pending)
+        runCatching { transport.respond(pending.wireId, JSONObject().put("outcome", JSONObject().put("outcome", "cancelled"))) }
+      }
     }
     questions.entries.filter { it.value.sessionId == session.id }.forEach { (id, pending) ->
       if (questions.remove(id, pending)) runCatching { transport.respond(pending.wireId, JSONObject().put("action", "cancel")) }
     }
+    return StopResult.REQUESTED
   }
   override suspend fun send(session: Session, text: String, agent: String?, model: ModelChoice?, references: List<FileReference>,
     inline: List<InlineFile>, id: String, delivery: Delivery): Unit = admissionLocks.computeIfAbsent(session.id) { Mutex() }.withLock {
     val running = session.id in active
     if (running && delivery == Delivery.QUEUE) throw ApiException(409, "此 $healthLabel 连接不支持当前轮次的排队")
-    load(session.id)
+    initialize()
+    if (inline.isNotEmpty() && !canSendImages()) throw ApiException(501, "当前 $healthLabel 不支持图片输入")
+    load(session.id, session)
     if (model != null) selectModel(session.id, model)
     val content = JSONArray()
     if (text.isNotBlank()) content.put(JSONObject().put("type", "text").put("text", text))
@@ -326,8 +402,6 @@ class AgyApi(
       val match = Regex("^data:(image/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$").matchEntire(file.uri)
         ?: throw ApiException(400, "$healthLabel 只接受 PNG、JPEG、WebP 或 GIF 图片")
       if (imageData(match.groupValues[1], match.groupValues[2]) == null) throw ApiException(400, "$healthLabel 图片无效或超过 8 MiB")
-      if (transport.initialization?.optJSONObject("agentCapabilities")?.optJSONObject("promptCapabilities")?.opt("image") == false)
-        throw ApiException(501, "当前 $healthLabel 不支持图片输入")
       content.put(JSONObject().put("type", "image").put("mimeType", match.groupValues[1]).put("data", match.groupValues[2]))
       parts.add(MessagePart("$id:image:$index", "file", path = file.uri, title = file.name, mime = match.groupValues[1]))
     }
@@ -344,25 +418,26 @@ class AgyApi(
       event(session.id, "session.execution.started")
       event(session.id, "session.status", JSONObject().put("status", JSONObject().put("type", "busy")))
     }
-    val result = try { transport.beginPrompt(JSONObject().put("sessionId", session.id).put("prompt", content)) }
+    val result = try { authenticatedCall { transport.beginPrompt(JSONObject().put("sessionId", session.id).put("prompt", content)) } }
     catch (error: Throwable) {
       if ((turnCounts[session.id]?.decrementAndGet() ?: 0) <= 0) { turnCounts.remove(session.id); active.remove(session.id) }
       synchronized(stateLock) {
         localEchoes[session.id]?.removeAll { it.id == id }
         if (error is ApiException) histories[session.id]?.removeAll { it.id == id }
       }
-      event(session.id, "session.error", JSONObject().put("error", "AGY 消息未确认，请核对会话后重试"))
+      event(session.id, "session.error", JSONObject().put("error", "$healthLabel 消息未确认，请核对会话")
+        .put("unverified", error !is ApiException))
       throw error
     }
     scope.launch {
       try {
-        val response = result.await()
+        val response = authenticatedCall { result.await() }
         if (transport.promptCompletesOnResponse) {
           transport.syncEvents()
           val stop = response.str("stopReason")
           if ((turnCounts[session.id]?.decrementAndGet() ?: 0) <= 0) {
             turnCounts.remove(session.id); active.remove(session.id)
-            requests.entries.removeAll { it.value.sessionId == session.id }
+            expirePermissions(session.id)
             questions.entries.removeAll { it.value.sessionId == session.id }
             synchronized(stateLock) { localEchoes.remove(session.id) }
             event(session.id, when (stop) { "end_turn" -> "session.execution.succeeded"; "cancelled" -> "session.execution.interrupted"; else -> "session.execution.failed" })
@@ -373,9 +448,12 @@ class AgyApi(
       catch (error: Exception) {
         if ((turnCounts[session.id]?.decrementAndGet() ?: 0) <= 0) { turnCounts.remove(session.id); active.remove(session.id) }
         synchronized(stateLock) { localEchoes.remove(session.id) }
-        event(session.id, "session.error", JSONObject().put("error", error.message ?: "AGY 请求结果未知，请核对会话"))
-        if (error is ApiException) event(session.id, "session.execution.failed")
-        else event(session.id, "server.connection", JSONObject().put("connected", false))
+        val details = JSONObject().put("error", error.message ?: "$healthLabel 请求结果未知，请核对会话")
+        if (error is ApiException) event(session.id, "session.execution.failed", details)
+        else {
+          event(session.id, "session.error", details.put("unverified", true))
+          event(session.id, "server.connection", JSONObject().put("connected", false))
+        }
       }
     }
     Unit
@@ -405,7 +483,7 @@ class AgyApi(
   }
   override suspend fun modelCatalogForSession(directory: String, session: Session?): List<ModelInfo> {
     if (session == null || session.directory != directory) return emptyList()
-    load(session.id)
+    load(session.id, session)
     return catalogFor(session.id)
   }
   private fun catalogFor(id: String): List<ModelInfo> {
@@ -442,11 +520,10 @@ class AgyApi(
     }
   }
   override suspend fun sessionPermissions(session: Session) = pendingPermissions(session.directory).filter { it.sessionId == session.id }
-  override suspend fun pendingPermissions(directory: String): List<PermissionRequest> = requests.entries.mapNotNull { (id, pending) ->
+  override suspend fun pendingPermissions(directory: String): List<PermissionRequest> = requests.values.mapNotNull { pending ->
     val cwd = sessions[pending.sessionId]?.directory.orEmpty()
     if (directory.isNotBlank() && directory != cwd) return@mapNotNull null
-    val tool = pending.params.optJSONObject("toolCall") ?: JSONObject()
-    PermissionRequest(id, pending.sessionId, cwd, tool.str("title").ifBlank { "AGY 请求权限" }, tool.toString(), manualOnly = true)
+    pending.properties.toPermission(cwd)
   }
   override suspend fun forms(directory: String): List<QuestionRequest> = questions.values.mapNotNull { pending ->
     val cwd = sessions[pending.sessionId]?.directory.orEmpty()
@@ -495,15 +572,21 @@ class AgyApi(
   }
   override suspend fun replyPermission(request: PermissionRequest, reply: String) {
     val pending = requests[request.id] ?: throw ApiException(409, "审批请求已失效")
-    require(pending.sessionId == request.sessionId) { "审批不属于该会话" }
-    val kind = when (reply) { "once" -> "allow_once"; "always" -> "allow_always"; else -> "reject_once" }
-    val options = pending.params.optJSONArray("options") ?: throw ApiException(502, "AGY 审批缺少选项")
-    val matches = (0 until options.length()).mapNotNull { options.optJSONObject(it) }.filter { it.str("kind") == kind }
-    val option = matches.singleOrNull()?.str("optionId")?.takeIf(String::isNotBlank)
-      ?: throw ApiException(501, "AGY 未提供此审批选项")
-    transport.respond(pending.wireId, JSONObject().put("outcome", JSONObject().put("outcome", "selected").put("optionId", option)))
-    requests.remove(request.id, pending)
-    event(request.sessionId, "permission.replied", JSONObject().put("id", request.id).put("requestID", request.id))
+    val current = pending.properties.toPermission(sessions[pending.sessionId]?.directory.orEmpty())
+    if (current != request || current.options.orEmpty().none { it.optionId == reply })
+      throw ApiException(409, "审批请求或选项已变化，请刷新")
+    if (!requests.remove(request.id, pending)) throw ApiException(409, "审批请求已失效")
+    try {
+      transport.respond(pending.wireId, JSONObject().put("outcome", JSONObject().put("outcome", "selected").put("optionId", reply)))
+    } finally { permissionSettled(request.id, pending) }
+  }
+  private fun permissionSettled(id: String, pending: PendingPermission) {
+    event(pending.sessionId, "permission.replied", JSONObject().put("id", id).put("requestID", id))
+  }
+  private fun expirePermissions(sessionId: String) {
+    requests.entries.filter { it.value.sessionId == sessionId }.forEach { (id, pending) ->
+      if (requests.remove(id, pending)) permissionSettled(id, pending)
+    }
   }
   override suspend fun replyQuestion(request: QuestionRequest, answers: List<List<String>>) {
     val pending = questions[request.id] ?: throw ApiException(409, "提问已失效")
@@ -543,7 +626,7 @@ class AgyApi(
     startCollector()
     val subscriber = Channel<ServerEvent>(256)
     synchronized(stateLock) { if (isClosed) subscriber.close(IOException("AGY 连接已关闭")) else subscribers.add(subscriber) }
-    try { health(); onOpen(); emitAll(subscriber.receiveAsFlow()) }
+    try { initialize(); onOpen(); emitAll(subscriber.receiveAsFlow()) }
     finally { synchronized(stateLock) { subscribers.remove(subscriber) }; subscriber.cancel() }
   }
   private fun handleFrame(frame: JSONObject) {
@@ -551,12 +634,28 @@ class AgyApi(
     val params = frame.optJSONObject("params") ?: JSONObject()
     val sessionId = params.str("sessionId")
     if (method == "session/request_permission" && frame.has("id") && sessionId.isNotBlank()) {
-      val wire = frame.opt("id")?.takeIf { it is String || it is Number } ?: return
-      val id = "${wire.javaClass.simpleName}:$wire"
-      requests[id] = PendingPermission(wire, sessionId, JSONObject(params.toString()))
-      val tool = params.optJSONObject("toolCall") ?: JSONObject()
-      event(sessionId, "permission.asked", JSONObject().put("id", id).put("action", tool.str("title").ifBlank { "AGY 请求权限" })
-        .put("message", tool.toString()).put("manualOnly", true).put("save", JSONArray()))
+      val wire = frame.opt("id")?.takeIf { it is String || it is Int || it is Long } ?: return
+      if (requests.values.any { it.wireId == wire }) return
+      val id = "acp:${UUID.randomUUID()}"
+      val tool = params.obj("toolCall")
+      val properties = JSONObject().put("id", id).put("sessionID", sessionId)
+        .put("action", tool.str("title").ifBlank { "$healthLabel 请求权限" }).put("message", tool.toString())
+        .put("manualOnly", true).put("_lagoonPermissionOptions", params.arr("options"))
+      if (properties.toPermission("").options.isNullOrEmpty()) {
+        scope.launch { runCatching { transport.respondError(wire, -32602, "Permission request has no usable options") } }
+        return
+      }
+      requests[id] = PendingPermission(wire, sessionId, properties)
+      event(sessionId, "permission.asked", JSONObject(properties.toString()))
+      return
+    }
+    if (method == "$/cancel_request") {
+      val item = requests.entries.singleOrNull { it.value.wireId == params.opt("requestId") } ?: return
+      val (id, pending) = item
+      if (requests.remove(id, pending)) {
+        permissionSettled(id, pending)
+        scope.launch { runCatching { transport.respond(pending.wireId, JSONObject().put("outcome", JSONObject().put("outcome", "cancelled"))) } }
+      }
       return
     }
     if (method == "elicitation/create" && frame.has("id") && sessionId.isNotBlank()) {
@@ -578,7 +677,7 @@ class AgyApi(
     val kind = update.str("sessionUpdate")
     if (kind == "prompt_completed" || kind == "prompt_failed") {
       active.remove(sessionId); turnCounts.remove(sessionId)
-      requests.entries.removeAll { it.value.sessionId == sessionId }
+      expirePermissions(sessionId)
       questions.entries.removeAll { it.value.sessionId == sessionId }
       synchronized(stateLock) { localEchoes.remove(sessionId) }
       val outcome = when { kind == "prompt_failed" -> "session.execution.failed"; update.str("stopReason") == "cancelled" -> "session.execution.interrupted"; update.str("stopReason") == "end_turn" -> "session.execution.succeeded"; else -> "session.execution.failed" }
@@ -666,38 +765,28 @@ class AgyApi(
     if (!isReplay && kind in setOf("user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"))
       event(sessionId, "session.transcript.invalidate")
   }
+
+  private companion object {
+    const val INCOMPLETE_WORKSPACES = "工作目录列表不完整，已显示可确认的目录。"
+  }
 }
 
-/**
- * AGY reports workspace locations either as a plain path or as a `file:` URI. Both carriers can be
- * percent-encoded (Chinese folder names, spaces, `#`), and decoding belongs at this boundary so
- * every later consumer — labels, project keys, file APIs — sees one canonical path.
- */
+/** Decode the URI carrier once. A filesystem path can legally contain literal percent escapes. */
 internal object AgyPath {
-  fun decode(value: String): String {
-    val trimmed = value.trim()
-    if (trimmed.startsWith("file:", ignoreCase = true)) {
-      val uri = runCatching { java.net.URI(trimmed) }.getOrNull()
-      if (uri != null && uri.scheme.equals("file", ignoreCase = true) &&
-        (uri.host.isNullOrEmpty() || uri.host.equals("localhost", ignoreCase = true))
-      ) {
-        // Do not use Paths.get(uri): it decodes bytes with the JVM's file-name charset, which is not
-        // UTF-8 on every device. The URI is UTF-8 by definition, so decode the raw path ourselves.
-        val decoded = percentDecode(uri.rawPath.orEmpty())
-        // Windows file URIs carry a leading slash before the drive letter: /C:/work -> C:/work.
-        return if (WINDOWS_DRIVE.containsMatchIn(decoded)) decoded.removePrefix("/") else decoded
-      }
-    }
-    return percentDecode(trimmed)
+  fun fromProtocol(value: String): String {
+    if (!value.startsWith("file:", ignoreCase = true)) return value
+    val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return ""
+    if (uri.rawQuery != null || uri.rawFragment != null ||
+      !uri.rawAuthority.isNullOrEmpty() && !uri.rawAuthority.equals("localhost", ignoreCase = true)) return ""
+    val decoded = runCatching { percentDecode(uri.rawPath.orEmpty()) }.getOrNull() ?: return ""
+    // Windows file URIs carry a leading slash before the drive letter: /C:/work -> C:/work.
+    return if (WINDOWS_DRIVE.containsMatchIn(decoded)) decoded.removePrefix("/") else decoded
   }
 
   private fun percentDecode(value: String): String {
-    if ('%' !in value) return value
-    // Decode only complete %XX runs. A literal percent in an ordinary folder name stays untouched;
-    // invalid UTF-8 is replaced rather than throwing the whole catalog read away.
     return PERCENT_RUN.replace(value) { match ->
       val bytes = match.value.chunked(3).map { it.substring(1).toInt(16).toByte() }.toByteArray()
-      String(bytes, Charsets.UTF_8)
+      Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
     }
   }
 

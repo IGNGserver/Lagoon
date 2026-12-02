@@ -195,6 +195,6 @@ class ApiCapabilitiesTest {
   }
 
   @Test fun aDocumentWithoutPathsMeansTheCurrentContract() {
-    assertEquals(ApiCapabilities.BASELINE, ApiCapabilities.fromDocument(JSONObject("{}")))
+    assertEquals(ApiCapabilities.UNKNOWN_NATIVE, ApiCapabilities.fromDocument(JSONObject("{}")))
   }
 }

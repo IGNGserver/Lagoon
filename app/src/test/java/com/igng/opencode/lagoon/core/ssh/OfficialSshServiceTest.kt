@@ -108,6 +108,18 @@ class OfficialSshServiceTest {
             assertTrue(clients[1].terminals(directory).none { it.id == terminal.id })
           }
           stage = "sibling ownership"
+          if (System.getenv("LAGOON_OFFICIAL_SSH_CODEX") == "1") {
+            stage = "Codex sibling"
+            SshCodexTransport(config, secrets, pool, timeoutMillis = 10_000).use { codex ->
+              val account = codex.call("account/read", JSONObject().put("refreshToken", false))
+              assertTrue(account.opt("requiresOpenaiAuth") is Boolean)
+              val threads = codex.call("thread/list", JSONObject().put("archived", false).put("limit", 5))
+              assertNotNull(threads.optJSONArray("data"))
+              assertEquals(1, connects.get())
+            }
+            assertEquals("2.2.6", clients[1].health())
+            stage = "sibling ownership"
+          }
           links[0].close()
           clients[0].awaitClosed()
           assertTrue(clients[0].isClosed)

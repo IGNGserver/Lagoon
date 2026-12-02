@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -25,6 +26,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.ConnectionPool
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -197,7 +199,8 @@ class DshApi(
       },
       settle = { eventId, outcome -> settleQuestionOutcome(eventId, outcome) },
       answer = { session, callId, answer ->
-        val accepted = call("userQuestions/answer", envelope(argsOf("agentId" to session, "callId" to callId, "answer" to answer)))
+        val accepted = call("userQuestions/answer",
+          envelope(argsOf("agentId" to session, "callId" to callId, "answer" to answer)), retried = true)
         if (accepted != true) throw ApiException(409, "提问已经结束，请刷新后确认")
       },
       refresh = { session -> refreshQuestionProjection(session) },
@@ -205,6 +208,14 @@ class DshApi(
       onError = { error -> Diagnostics.warn("DshApi", "提问状态更新失败", error) })
   }
   private val questionCoordinator: DshQuestionCoordinator get() = questionCoordinatorDelegate.value
+  private data class QuestionProjection(val value: JSONObject?, val seq: Long?)
+  private val questionProjectionKeys = setOf("userQuestions", "inbox")
+  private val questionProjections = mutableMapOf<String, Map<String, QuestionProjection>>()
+  private val emptyQuestionProjection = JSONObject().put("active", JSONArray()).put("settled", JSONArray())
+  private val questionControlLock = Any()
+  private var questionControlJob: Job? = null
+  private val questionControlReady = CompletableDeferred<Unit>()
+  @Volatile private var questionControlSessions: Set<String> = emptySet()
   /** 需要实时事件（`session/follow`）的会话，最近打开的放最后。 */
   private val watched = LinkedHashSet<String>()
   /** 当前打开的会话；容量淘汰时优先保留，避免首页刷新把正在阅读的 follow 挤掉。 */
@@ -402,6 +413,8 @@ class DshApi(
     executions.clear(); outcomeReads.clear()
     synchronized(approvalLock) { pendingApprovals.clear(); approvalAttempts.clear() }
     pendingQuestions.clear()
+    synchronized(questionControlLock) { questionControlJob?.cancel() }
+    synchronized(listingApplyLock) { questionProjections.clear() }
     questionEventClients.clear()
     try {
       muxOwner.close()
@@ -424,32 +437,58 @@ class DshApi(
   @Volatile private var cookieRejected = false
   @Volatile private var renewAttemptedAt = 0L
   private val authLock = Mutex()
+  // A launch token is tied to one remote process. Once it is rejected, neither the token nor
+  // the constructor's saved cookie should be tried again by this client.
+  private var tokenRotation: ApiException? = null
+  private var rotationNotified = false
 
-  private suspend fun cookie(): String = authLock.withLock {
+  private suspend fun cookie(notifyRotation: Boolean = true): String = authLock.withLock {
     val current = sessionCookie?.takeIf { DshCookie.isFresh(it, clock()) }
     if (current != null) {
-      scheduleRenewal(current)
+      if (tokenRotation == null) scheduleRenewal(current)
       return@withLock current
     }
     sessionCookie = null
+    tokenRotation?.let { throw rotationFailure(it, notifyRotation) }
     try {
       connect().also(::adopt)
     } catch (error: ApiException) {
-      // 隧道里的启动令牌在远端 dsh 重启后作废，但浏览器 Cookie 跨进程仍然有效。
-      val saved = credentials.cookie.trim().takeIf { error.code == AUTH_TOKEN_ROTATED && DshCookie.isFresh(it, clock()) }
-      if (saved != null) saved.also(::adopt)
-      else {
-        if (error.code == AUTH_TOKEN_ROTATED) runCatching { ioScope.launch { onAuthTokenRotated() } }
-        throw error
+      if (error.code != AUTH_TOKEN_ROTATED) throw error
+      tokenRotation = error
+      // The signed browser cookie may survive a process restart. The authenticated index proves
+      // it still works with a single read and keeps unconfirmed credentials out of business RPCs.
+      val saved = credentials.cookie.trim().takeIf { !cookieRejected && DshCookie.isFresh(it, clock()) }
+      if (saved != null) {
+        val request = Request.Builder().url(base).header("Cookie", saved)
+          .header("Accept", "text/html").get().build()
+        val status = try {
+          runHttpCall(request, noRetry = true) { it.code }
+        } catch (failure: IOException) {
+          throw ApiException(0, "无法验证已保存的 DSH 登录状态：${failure.message.orEmpty()}")
+        }
+        if (status in 200..299) return@withLock saved.also(::adopt)
+        if (status != 401) throw ApiException(status, httpMessage(status), "http/$status")
+        cookieRejected = true
+        runCatching { onCookie("") }
       }
+      throw rotationFailure(error, notifyRotation)
     }
+  }
+
+  private fun rotationFailure(error: ApiException, notify: Boolean): ApiException {
+    if (notify && !rotationNotified) {
+      rotationNotified = true
+      ioScope.launch { onAuthTokenRotated() }
+    }
+    return error
   }
 
   /**
    * Proves the tunneled credentials work without reading the whole session catalog.
    */
   suspend fun probeAuth() {
-    cookie()
+    // The attach loop handles a failed probe directly. A published client uses the callback.
+    cookie(notifyRotation = false)
   }
 
   private fun repairMessage(): String = REPAIR_MESSAGE
@@ -469,6 +508,7 @@ class DshApi(
     sessionCookie = null
     cookieRejected = true
     if (DshCookie.isDurable(pair)) runCatching { onCookie("") }
+    tokenRotation?.let { throw rotationFailure(it, notify = true) }
   }
 
   /**
@@ -518,6 +558,9 @@ class DshApi(
     } catch (error: ApiException) {
       // /connect 不存在（0.2.0 线）：说明根路径就不是 dsh 的认证入口。
       if (error.status == 404) throw ApiException(401, "连接成功但没有拿到会话 Cookie，请确认地址指向 dsh web 且启动令牌来自该实例", AUTH_EXPIRED)
+      if (hostHeader != null && error.status == 401) {
+        throw ApiException(401, "远端 dsh web 已重启，正在重新获取启动令牌", AUTH_TOKEN_ROTATED)
+      }
       throw error
     }
   }
@@ -643,12 +686,12 @@ class DshApi(
       } catch (error: IOException) {
         throw ApiException(0, "无法连接 DeepSeek Harness：${error.message ?: "网络不可达"}")
       }
-      if (status == 401 && !retried) {
+      if (status == 401) {
         // Cookie 失效（过期、签名密钥被撤销，或 API Peer 随连接/进程消失）：丢弃后重新换一张。
         rejectCookie(current)
-        return@withContext call(endpoint, payload, retried = true)
+        if (!retried) return@withContext call(endpoint, payload, retried = true)
+        throw ApiException(401, repairMessage(), AUTH_EXPIRED, JSONObject().put("status", status))
       }
-      if (status == 401) throw ApiException(401, repairMessage(), AUTH_EXPIRED, JSONObject().put("status", status))
       if (status !in 200..299) throw ApiException(status, httpMessage(status), "http/$status", JSONObject().put("status", status))
       val parsed = decodeRpcResponse(status, contentType, body)
       val result = parsed.optJSONObject("result") ?: throw ApiException(status, "服务器响应缺少 result")
@@ -901,6 +944,7 @@ class DshApi(
   /** Called with listingApplyLock after authoritative deletion or an explicit remove event. */
   private fun removeDeletedSession(id: String) {
     deletedSessionEpochs[id] = (deletedSessionEpochs[id] ?: 0L) + 1L
+    questionProjections.remove(id)
     if (activeSessionId == id) activeSessionId = null
     synchronized(watched) { watched.remove(id) }
     stopFollow(id)
@@ -2659,26 +2703,169 @@ class DshApi(
     val delivery = questionEventClients[eventId] ?: throw ApiException(409, "提问事件通道已变化，请刷新后确认")
     try {
       call("\$events/result", envelope(JSONObject().put("clientId", delivery.clientId)
-        .put("eventId", delivery.wireEventId).put("outcome", outcome)))
+        .put("eventId", delivery.wireEventId).put("outcome", outcome)), retried = true)
     } finally {
       questionEventClients.remove(eventId, delivery)
     }
   }
 
-  private suspend fun refreshQuestionProjection(sessionId: String) {
-    val before = synchronized(listingApplyLock) { deletedSessionEpochs[sessionId] }
-    if (before != null) throw ApiException(404, "会话已删除", "session/not-found")
-    val result = call("session/projections", requestArgs(JSONObject().put("sessionId", sessionId))) as? JSONObject
-      ?: throw IOException("提问投影不是对象")
-    val values = result.optJSONObject("values") ?: throw IOException("提问投影缺少 values")
-    synchronized(listingApplyLock) {
-      if (deletedSessionEpochs[sessionId] != before) throw ApiException(404, "会话已删除", "session/not-found")
-      questionCoordinator.reconcile(sessionId, values)
+  /** Apply per-key watermarks so a partial delta cannot suppress a baseline for another key. */
+  private fun applyQuestionProjection(sessionId: String, values: JSONObject, seq: Long?, complete: Boolean = false) {
+    val previous = questionProjections[sessionId].orEmpty()
+    val merged = previous.toMutableMap()
+    for (key in questionProjectionKeys) {
+      val raw = values.opt(key)
+      if (raw == null && !complete) continue
+      val current = previous[key]
+      if (current?.seq != null && (seq == null || seq <= current.seq)) continue
+      if (raw != null && raw != JSONObject.NULL && raw !is JSONObject) throw IOException("DSH 提问投影字段无效：$key")
+      merged[key] = QuestionProjection(raw as? JSONObject, seq)
+    }
+    if (merged == previous) return
+    val body = JSONObject()
+    merged["userQuestions"]?.let { body.put("userQuestions", it.value ?: emptyQuestionProjection) }
+    merged["inbox"]?.value?.let { body.put("inbox", it) }
+    questionCoordinator.reconcile(sessionId, body)
+    questionProjections[sessionId] = merged
+  }
+
+  private fun applyQuestionRead(sessionId: String, result: Any?, before: Map<String, QuestionProjection>?): Boolean {
+    if (deletedSessionEpochs[sessionId] != null) return true
+    if (result == null || result == JSONObject.NULL) {
+      // An absent session clears only a view that remained unchanged while the read was in flight.
+      if (questionProjections[sessionId] === before) {
+        questionCoordinator.reconcile(sessionId, JSONObject().put("userQuestions", emptyQuestionProjection))
+        questionProjections[sessionId] = before.orEmpty().mapValues { (_, value) -> value.copy(value = null) }
+        return true
+      }
+      return false
+    }
+    val block = result as? JSONObject ?: throw IOException("提问投影不是对象")
+    val values = block.optJSONObject("values") ?: throw IOException("提问投影缺少 values")
+    return when (block.str("kind")) {
+      "sequenced" -> {
+        applyQuestionProjection(sessionId, values, questionCut(block, "asOfSeq"), complete = true)
+        true
+      }
+      // Migration hints describe persisted data. Only live delivery or a current projection
+      // can grant a route for submitting an answer.
+      "migration-required" -> false
+      "" -> when {
+        // 0.2.0 returned SessionProjectionBaseline directly, with an exact asOfSeq.
+        block.has("asOfSeq") -> {
+          applyQuestionProjection(sessionId, values, questionCut(block, "asOfSeq"), complete = true)
+          true
+        }
+        questionProjections[sessionId] === before -> {
+          applyQuestionProjection(sessionId, values, null)
+          values.optJSONObject("userQuestions") != null
+        }
+        else -> false
+      }
+      else -> throw IOException("DSH 提问投影类型无效")
+    }
+  }
+
+  private fun questionCut(frame: JSONObject, key: String): Long {
+    val raw = frame.opt(key) as? Number ?: throw IOException("DSH 提问投影缺少有效的 $key")
+    val seq = raw.toLong()
+    if (seq in -1..9_007_199_254_740_991L && raw.toDouble() == seq.toDouble()) return seq
+    throw IOException("DSH 提问投影缺少有效的 $key")
+  }
+
+  private suspend fun refreshQuestionProjection(sessionId: String): Boolean {
+    val before = synchronized(listingApplyLock) {
+      if (deletedSessionEpochs[sessionId] != null) return true
+      questionProjections[sessionId]
+    }
+    val result = call("session/projections", requestArgs(JSONObject().put("sessionId", sessionId)))
+    return synchronized(listingApplyLock) {
+      applyQuestionRead(sessionId, result, before)
+    }
+  }
+
+  private fun startQuestionControl() = synchronized(questionControlLock) {
+    if (questionControlJob == null && !isClosed) questionControlJob = ioScope.launch {
+      var backoff = EVENTS_RETRY_MIN_MILLIS
+      while (isActive && !isClosed) {
+        val baseline = CompletableDeferred<Unit>()
+        val ended = CompletableDeferred<Throwable?>()
+        var stream: WebSocket? = null
+        var acceptingFrames = true
+        try {
+          stream = openMux("session/control", noArgs(), onItem = item@{ frame ->
+            synchronized(listingApplyLock) {
+              if (!acceptingFrames || isClosed) return@item
+              when (frame.str("type")) {
+                "baseline" -> {
+                  val projections = frame.obj("value").optJSONObject("projections")
+                    ?: throw IOException("DSH 控制流缺少提问基线")
+                  val attached = mutableSetOf<String>()
+                  for (id in projections.keys()) {
+                    if (deletedSessionEpochs[id] != null) continue
+                    val block = projections.getJSONObject(id)
+                    applyQuestionProjection(id, block.getJSONObject("values"), questionCut(block, "asOfSeq"), complete = true)
+                    attached += id
+                  }
+                  questionControlSessions = attached
+                  baseline.complete(Unit)
+                  questionControlReady.complete(Unit)
+                }
+                "projection" -> {
+                  if (!baseline.isCompleted) throw IOException("DSH 控制流未先提供基线")
+                  val id = frame.str("sessionId")
+                  if (id.isNotBlank() && deletedSessionEpochs[id] == null) {
+                    val values = JSONObject()
+                    if (frame.has("changes")) {
+                      val changes = frame.getJSONArray("changes")
+                      for (index in 0 until changes.length()) {
+                        val change = changes.getJSONObject(index)
+                        val key = change.getString("key")
+                        if (key in questionProjectionKeys) values.put(key, change.get("val"))
+                      }
+                    } else {
+                      // 0.2.0 and 0.2.1 emitted a separate frame for every changed key.
+                      val key = frame.getString("key")
+                      if (key in questionProjectionKeys) values.put(key, frame.get("value"))
+                    }
+                    applyQuestionProjection(id, values, questionCut(frame, "seq"))
+                    if (values.has("userQuestions") && id !in questionControlSessions)
+                      questionControlSessions = questionControlSessions + id
+                  }
+                }
+              }
+            }
+          }, onClosed = { ended.complete(it) })
+          withTimeoutOrNull(streamFirstFrameTimeoutMillis) {
+            kotlinx.coroutines.selects.select<Unit> {
+              baseline.onAwait { }
+              ended.onAwait { throw it ?: IOException("DSH 控制流未提供基线") }
+            }
+          } ?: throw IOException("等待 DSH 控制流基线超时")
+          backoff = EVENTS_RETRY_MIN_MILLIS
+          throw ended.await() ?: IOException("DSH 控制流已关闭")
+        } catch (cancel: CancellationException) {
+          throw cancel
+        } catch (error: Exception) {
+          if (error is ApiException && (error.isDshMethodUnavailable || error.code == "gateway/method-not-found")) return@launch
+          Diagnostics.warn("DshApi", "提问控制流暂不可用", error)
+        } finally {
+          synchronized(listingApplyLock) {
+            acceptingFrames = false
+            questionControlSessions = emptySet()
+          }
+          questionControlReady.complete(Unit)
+          stream?.cancel()
+        }
+        delay(backoff)
+        backoff = (backoff * 2).coerceAtMost(30_000L)
+      }
     }
   }
 
   private fun refreshQuestionsAfterDurableEvent(sessionId: String, event: JSONObject) {
     if (!questionCoordinatorDelegate.isInitialized() || closing.get()) return
+    if (sessionId in questionControlSessions) return
     if (event.str("type") !in setOf("tool/result", "user/message", "turn/end", "session/inbox")) return
     synchronized(questionRefreshes) {
       if (questionRefreshes[sessionId]?.isActive == true) {
@@ -3394,11 +3581,15 @@ class DshApi(
    */
   override suspend fun composerContext(id: String): ComposerContext = withContext(Dispatchers.IO) {
     val goalEpoch = goalCacheEpoch(id)
-    val value = call("session/projections", requestArgs(JSONObject().put("sessionId", id))) as? JSONObject
-      ?: return@withContext ComposerContext()
-    val values = value.obj("values")
-    questionCoordinator.reconcile(id, values)
-    ComposerContext(inbox = inboxMessages(values), todos = values.todoProjection(),
+    val before = synchronized(listingApplyLock) { questionProjections[id] }
+    val result = call("session/projections", requestArgs(JSONObject().put("sessionId", id)))
+    val inbox = synchronized(listingApplyLock) {
+      applyQuestionRead(id, result, before)
+      questionProjections[id]?.get("inbox")?.value
+    }
+    val values = (result as? JSONObject)?.optJSONObject("values")
+      ?: return@withContext ComposerContext(inbox = inboxMessages(inbox))
+    ComposerContext(inbox = inboxMessages(inbox), todos = values.todoProjection(),
       goal = if (values.has("goal")) mergeGoalRead(id, values.goalProjection(), startedEpoch = goalEpoch)
          else synchronized(goalCacheLock) { latestGoalViews[id].takeIf { goalEpoch != goalCacheEpoch(id) } })
   }
@@ -3406,9 +3597,8 @@ class DshApi(
   override suspend fun inbox(id: String): List<Message> = composerContext(id).inbox
 
   /** `inbox` 投影（`next-turn` 等待当前轮，`next-step` 下一步）折算成排队消息。 */
-  private fun inboxMessages(values: JSONObject): List<Message> {
-    val inbox = values.obj("inbox")
-    if (inbox.length() == 0) return emptyList()
+  private fun inboxMessages(inbox: JSONObject?): List<Message> {
+    if (inbox == null || inbox.length() == 0) return emptyList()
     val now = System.currentTimeMillis()
     val out = mutableListOf<Message>()
     for ((key, queued) in listOf("next-turn" to true, "next-step" to false)) {
@@ -4032,7 +4222,8 @@ class DshApi(
     val request = if (workspaceId != null) JSONObject().put("workspaceId", workspaceId)
     else JSONObject().put("cwd", directory)
     if (reuse != null) request.put("sessionId", reuse)
-    val result = callObject("session/create", requestArgs(request))
+    val result = call("session/create", requestArgs(request), retried = true) as? JSONObject
+      ?: throw ApiException(502, "新会话结果未确认，请核对 Host 会话列表")
     val id = result.str("sessionId").ifBlank { throw ApiException(502, "服务器没有返回新会话 id") }
     val created = Session(
       id = id, directory = directory, title = title.ifBlank { "新会话" },
@@ -4088,17 +4279,18 @@ class DshApi(
     Session(id, session.directory, "${session.title} 副本", System.currentTimeMillis())
   }
 
-  override suspend fun abort(session: Session) {
+  override suspend fun abort(session: Session): StopResult {
     val parent = session.parentId?.takeIf { it.isNotBlank() }
     if (parent != null && parent != session.id) {
       call("subagents/interruptByParent", envelope(argsOf(
         "childSessionId" to session.id,
         "parentSessionId" to parent,
         "mode" to (session.subagentMode?.takeIf { it.isNotBlank() } ?: "continuable")
-      )))
-      return
+      )), retried = true)
+      return StopResult.REQUESTED
     }
-    call("session/cancel", requestArgs(JSONObject().put("sessionId", session.id)))
+    call("session/cancel", requestArgs(JSONObject().put("sessionId", session.id)), retried = true)
+    return StopResult.REQUESTED
   }
 
   override suspend fun compact(session: Session) {
@@ -4400,17 +4592,34 @@ class DshApi(
   override val recoverableQuestions: Boolean get() = true
 
   override suspend fun forms(directory: String): List<QuestionRequest> {
-    val listed = if (known.isEmpty() && questionSession == null && directory.isNotBlank())
-      listing().items.mapNotNull(::itemToSession) else emptyList()
-    val matching = (known.values + listed).distinctBy { it.id }.filter { !it.archived && !it.blank &&
-      (directory.isBlank() || normalizedDirectory(it.directory) == normalizedDirectory(directory)) }
-    val sessions = (matching.map { it.id } + listOfNotNull(questionSession)).distinct()
-    // A partial scan is never an authoritative empty directory. The overview retains its last
-    // question snapshot on this explicit error instead of silently losing unscanned requests.
-    if (sessions.size > 256) throw ApiException(409, "目录中的会话过多，提问对账未完成，请打开目标会话")
-    if (directory.isNotBlank() && sessions.isEmpty()) return emptyList()
-    for (id in sessions) refreshQuestionProjection(id)
-    return pendingQuestions.values.filter { directory.isBlank() || normalizedDirectory(it.directory) == normalizedDirectory(directory) }
+    val candidates = pendingQuestions.values.map { it.sessionId }.toSet() + listOfNotNull(questionSession)
+    for (id in candidates) if (id !in questionControlSessions) refreshQuestionProjection(id)
+    return questionForms().filter { directory.isBlank() || normalizedDirectory(it.directory) == normalizedDirectory(directory) }
+  }
+
+  override suspend fun recoverQuestions(sessionIds: Set<String>): QuestionRecovery {
+    startQuestionControl()
+    if (!isClosed) withTimeoutOrNull(streamFirstFrameTimeoutMillis) { questionControlReady.await() }
+    val relevant = sessionIds + listOfNotNull(questionSession) + pendingQuestions.values.map { it.sessionId }
+    val verified = synchronized(listingApplyLock) {
+      relevant.filterTo(mutableSetOf()) { id -> id in questionControlSessions &&
+        questionProjections[id]?.get("userQuestions")?.seq != null }
+    }
+    for (id in relevant - verified) {
+      try {
+        if (refreshQuestionProjection(id)) verified += id
+      } catch (cancel: CancellationException) {
+        throw cancel
+      } catch (error: Exception) {
+        Diagnostics.warn("DshApi", "会话提问对账未完成", error)
+        if (error.isRetryableTransportFailure() || (error as? ApiException)?.status in setOf(401, 403)) break
+      }
+    }
+    return QuestionRecovery(questionForms(), verified)
+  }
+
+  private fun questionForms(): List<QuestionRequest> = pendingQuestions.values.map { question ->
+    known[question.sessionId]?.directory?.let { question.copy(directory = it) } ?: question
   }
 
   override suspend fun replyPermission(request: PermissionRequest, reply: String) {

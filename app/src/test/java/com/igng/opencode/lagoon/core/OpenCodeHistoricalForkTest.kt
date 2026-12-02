@@ -93,13 +93,18 @@ class OpenCodeHistoricalForkTest {
     }
   }
 
-  @Test fun basicForkRequiresCapabilityButTheUndiscoveredBaselineStillUsesEmptyObject() = runBlocking {
+  @Test fun basicForkRequiresCapabilityAndUsesAnEmptyRequest() = runBlocking {
     MockWebServer().use { server ->
+      server.enqueue(MockResponse().setBody(forkDocument()))
       server.enqueue(MockResponse().setBody(ack()))
       val client = api(server)
       try {
+        assertEquals(501, (runCatching { client.forkSession(source) }.exceptionOrNull() as? ApiException)?.status)
+        assertEquals(0, server.requestCount)
+        assertTrue(client.discoverCapabilities().fork)
+        assertEquals("/openapi.json", server.takeRequest(1, TimeUnit.SECONDS)?.path)
         assertEquals("ses_fork", client.forkSession(source).id)
-        val request = server.takeRequest()
+        val request = requireNotNull(server.takeRequest(1, TimeUnit.SECONDS))
         assertEquals("/api/session/ses_source/fork", request.path)
         assertEquals(0, JSONObject(request.body.readUtf8()).length())
       } finally { client.close() }
@@ -119,16 +124,16 @@ class OpenCodeHistoricalForkTest {
     for (historical in listOf(false, true)) for (body in listOf(
       """{"data":{}}""", """{"data":{"id":" "}}""", """{"data":{"id":42}}""", ack(source.id)
     )) MockWebServer().use { server ->
-      if (historical) server.enqueue(MockResponse().setBody(forkDocument()))
+      server.enqueue(MockResponse().setBody(forkDocument()))
       server.enqueue(MockResponse().setBody(body))
       val client = api(server)
       try {
-        if (historical) client.discoverCapabilities()
+        client.discoverCapabilities()
         val error = runCatching {
           if (historical) client.forkSession(source, ForkBoundary.OpenCodeBefore("msg_selected")) else client.forkSession(source)
         }.exceptionOrNull()
         assertEquals(body, 502, (error as? ApiException)?.status)
-        assertEquals(if (historical) 2 else 1, server.requestCount)
+        assertEquals(2, server.requestCount)
       } finally { client.close() }
     }
   }
@@ -136,21 +141,22 @@ class OpenCodeHistoricalForkTest {
   @Test fun basicAndHistoricalForkNeverReplayAfterDisconnectOrHttpFollowupStatus() = runBlocking {
     for (historical in listOf(false, true)) for (status in listOf(0, 401, 403, 408, 503)) {
       MockWebServer().use { server ->
-        if (historical) server.enqueue(MockResponse().setBody(forkDocument()))
+        server.enqueue(MockResponse().setBody(forkDocument()))
         server.enqueue(if (status == 0) MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
           else MockResponse().setResponseCode(status).setHeader("Retry-After", "0"))
         // A replay would return success and turn an unknown/rejected operation into a second fork.
         server.enqueue(MockResponse().setBody(ack("ses_duplicate")))
         val client = api(server)
         try {
-          if (historical) { client.discoverCapabilities(); server.takeRequest() }
+          client.discoverCapabilities()
+          assertEquals("/openapi.json", server.takeRequest(1, TimeUnit.SECONDS)?.path)
           val error = runCatching {
             if (historical) client.forkSession(source, ForkBoundary.OpenCodeBefore("msg_selected")) else client.forkSession(source)
           }.exceptionOrNull()
           assertTrue("historical=$historical status=$status: $error", error is IOException)
           if (status != 0) assertEquals(status, (error as? ApiException)?.status)
-          assertEquals("POST", server.takeRequest().method)
-          assertEquals(if (historical) 2 else 1, server.requestCount)
+          assertEquals("POST", server.takeRequest(1, TimeUnit.SECONDS)?.method)
+          assertEquals(2, server.requestCount)
           assertNull(server.takeRequest(100, TimeUnit.MILLISECONDS))
         } finally { client.close() }
       }

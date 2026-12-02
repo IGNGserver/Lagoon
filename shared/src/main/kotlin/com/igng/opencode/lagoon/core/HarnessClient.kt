@@ -2,6 +2,22 @@ package com.igng.opencode.lagoon.core
 
 import kotlinx.coroutines.flow.Flow
 
+/** Pending question cards and the session IDs for which absence was checked. */
+data class QuestionRecovery(val questions: List<QuestionRequest>, val verifiedSessionIds: Set<String>)
+
+enum class StopResult { REQUESTED, NOT_INTERRUPTED, INTERRUPTED }
+
+enum class ActivityScope { COMPLETE, OBSERVED, UNAVAILABLE }
+
+data class SettledTurn(val id: String, val outcome: String)
+
+data class ActivityRead(
+  val active: Set<String>,
+  val scope: ActivityScope = ActivityScope.COMPLETE,
+  val turns: Map<String, String> = emptyMap(),
+  val settled: Map<String, SettledTurn> = emptyMap()
+)
+
 /**
  * 一个 harness 客户端。
  *
@@ -9,7 +25,11 @@ import kotlinx.coroutines.flow.Flow
  * 各自实现同一套方法面，控制器与 UI 因此完全与协议无关：读列表、发消息、中止、审批、事件流都走这里。
  */
 sealed interface QueueAction {
-  data class Edit(val text: String) : QueueAction
+  data class Edit(val text: String) : QueueAction {
+    internal val replacementId = MessageIds.ascending()
+    // Kept with the user's edit until an exact admission is known.
+    @Volatile internal var replacement: QueuedPromptReplacement? = null
+  }
   data object Remove : QueueAction
   data object Steer : QueueAction
 }
@@ -30,6 +50,8 @@ interface HarnessClient {
 
   /** 连通性探测；返回服务端可读的版本描述。 */
   suspend fun health(): String
+  /** Called after this same client has successfully returned its first session page. */
+  suspend fun healthAfterCatalog(): String = health()
 
   suspend fun projects(): List<Project>
 
@@ -60,6 +82,9 @@ interface HarnessClient {
    * 已经持续维护工作区清单的 harness 直接返回本地清单，不额外开流；其余可以按需做一次廉价读取。
    */
   suspend fun projectsForDisplay(): List<Project> = projects()
+  suspend fun projectsForDisplay(firstPage: ApiPage<Session>): List<Project> = projectsForDisplay()
+  suspend fun displayProjectCatalog(firstPage: ApiPage<Session>): DisplayProjectCatalog =
+    DisplayProjectCatalog(projectsForDisplay(firstPage), firstPage.notice)
 
   suspend fun session(id: String): Session
 
@@ -91,6 +116,10 @@ interface HarnessClient {
   /** [messagesPage] with each message's wire JSON when [cacheableTranscripts]; null `raw` otherwise. */
   suspend fun messageRecords(id: String, cursor: String? = null, size: Int = 20): ApiPage<MessageRecord> =
     messagesPage(id, cursor, size).let { page -> ApiPage(page.items.map { MessageRecord(it, null) }, page.next) }
+
+  /** Allows a saved session's confirmed cwd to be used when the protocol cannot enumerate history. */
+  suspend fun messageRecords(session: Session, cursor: String? = null, size: Int = 20): ApiPage<MessageRecord> =
+    messageRecords(session.id, cursor, size)
 
   suspend fun inbox(id: String): List<Message>
 
@@ -168,6 +197,9 @@ interface HarnessClient {
 
   suspend fun activeSessions(): Set<String>
 
+  /** Settled results are tied to the tracked run for the corresponding session. */
+  suspend fun readActivity(tracked: Map<String, TaskState>): ActivityRead = ActivityRead(activeSessions())
+
   suspend fun shells(directory: String): List<ShellJob>
 
   /** The scope stays explicit even if two Sessions have the same directory. */
@@ -237,7 +269,7 @@ interface HarnessClient {
   suspend fun forkSession(session: Session, boundary: ForkBoundary): Session =
     throw ApiException(501, "此服务未声明指定历史边界分叉")
 
-  suspend fun abort(session: Session)
+  suspend fun abort(session: Session): StopResult
 
   suspend fun compact(session: Session)
 
@@ -299,6 +331,8 @@ interface HarnessClient {
 
   /** Durable continued questions can remain answerable while their session is idle. */
   val recoverableQuestions: Boolean get() = false
+  /** One binding-wide question reconciliation, with durable identities still relevant to the UI. */
+  suspend fun recoverQuestions(sessionIds: Set<String>): QuestionRecovery = QuestionRecovery(forms(""), emptySet())
 
   suspend fun replyPermission(request: PermissionRequest, reply: String)
 
@@ -360,6 +394,15 @@ interface HarnessClient {
     /** 后台 shell 输出一次读取的字节数；界面只保留最近一页，避免长任务占满内存。 */
     const val SHELL_OUTPUT_PAGE = 64 * 1024
   }
+}
+
+data class DisplayProjectCatalog(val projects: List<Project>, val notice: String? = null)
+
+/** Reuse the current ACP list as the authorization probe. A catalog parse failure can still use the raw probe. */
+internal suspend fun HarnessClient.healthAfterCatalog(firstPage: Result<ApiPage<Session>>): String {
+  val failure = firstPage.exceptionOrNull() ?: return healthAfterCatalog()
+  if (failure is ApiException && failure.status in setOf(401, 403)) throw failure
+  return health()
 }
 
 /** One timeline message and, when the protocol has one, its wire JSON exactly as the server sent it. */

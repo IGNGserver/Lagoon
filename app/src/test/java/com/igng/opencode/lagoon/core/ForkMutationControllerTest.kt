@@ -63,6 +63,41 @@ class ForkMutationControllerTest {
     client.close()
   }
 
+  @Test fun partialDshForkRetainsCreatedIdentityAndReadsOnlyThatSession() = runBlocking {
+    var writes = 0
+    val reads = mutableListOf<String>()
+    val child = Session("attached-later", "/repo", "Child", 2)
+    val client = object : HarnessClient by base() {
+      override suspend fun forkSession(session: Session, boundary: ForkBoundary): Session {
+        writes++
+        throw ApiException(200, "Failed after creation", "session/workspace-attach-failed",
+          org.json.JSONObject().put("sessionId", child.id))
+      }
+
+      override suspend fun session(id: String): Session {
+        reads += id
+        if (reads.size == 1) throw ApiException(503, "Research host offline")
+        return child
+      }
+    }
+    try {
+      val f = Fixture(client, profile, source)
+      val target = f.state.value.forkTarget("input")!!
+      f.controller.forkAt(target).join()
+      val partial = f.state.value.dshWorkspaceRecovery()!!
+      assertEquals(child.id, partial.sessionId)
+      assertNotNull(partial.lookupError)
+      assertNull(partial.session)
+      assertFalse(f.state.value.canForkSession())
+      f.controller.forkAt(target).join()
+      f.controller.recoverDshWorkspaceSession(partial).join()
+      assertEquals(child.id, f.state.value.dshWorkspaceRecovery()?.session?.id)
+      assertEquals(listOf(child.id, child.id), reads)
+      assertEquals(1, writes)
+      assertEquals("unsent", f.store.draft(profile.id, source.id))
+    } finally { client.close() }
+  }
+
   @Test fun lateAcknowledgementDoesNotInsertOrSelectChildInReplacementContext() = runBlocking {
     val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>(); var writes = 0
     val client = object : HarnessClient by base() {

@@ -47,7 +47,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val permissionId = intent.getStringExtra("permissionId")
         val permissionDirectory = intent.getStringExtra("permissionDirectory") ?: directory
         val succeeded = withTimeoutOrNull(ACTION_TIMEOUT_MILLIS) {
-          runAction(appContext, serverId, sessionId, directory, action, permissionId, permissionDirectory, intent.getStringExtra("profileUrl"))
+          runAction(appContext, serverId, sessionId, directory, action, permissionId, permissionDirectory,
+            intent.getStringExtra("profileUrl"), intent.getStringExtra("permissionOptionId"))
         } ?: false
         if (succeeded) TaskNotifications(appContext).cancel(serverId, sessionId)
         else Diagnostics.warn("NotificationAction", "操作未在时限内确认，保留通知以便重试：$action")
@@ -69,7 +70,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
     action: String,
     permissionId: String?,
     permissionDirectory: String,
-    profileUrl: String?
+    profileUrl: String?,
+    optionId: String?
   ): Boolean {
     val deviceStore = DeviceStore(context)
     val store = ServerStore(context, deviceStore)
@@ -82,19 +84,25 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val client = lease.client
         when (action) {
           "abort" -> client.abort(Session(sessionId, directory, "", 0))
-          "reject", "once" -> {
+          "reject", "once", "reject_option" -> {
             val requestId = permissionId ?: error("缺少权限 ID")
             // Re-read the request from its session so a stale notification can never answer a different one.
             val pendingRequest = client.sessionPermissions(Session(sessionId, permissionDirectory, "", 0)).firstOrNull { it.id == requestId }
             if (pendingRequest != null) {
               // Old notification PendingIntents may survive a policy/connection change.
-              if (action == "once" && !pendingRequest.canApproveFromNotification()) return false
+              val reply = if (action == "reject_option") {
+                pendingRequest.options?.singleOrNull { it.kind == "reject_once" }
+                  ?.optionId?.takeIf { it == optionId } ?: return false
+              } else {
+                if (pendingRequest.options != null || action == "once" && !pendingRequest.canApproveFromNotification()) return false
+                action
+              }
               try {
-                client.replyPermission(pendingRequest, action)
+                client.replyPermission(pendingRequest, reply)
               } catch (e: ApiException) {
                 if (e.status != 404) throw e
               }
-            } else if (profile.protocol == HarnessProtocol.DSH) {
+            } else if (profile.protocol == HarnessProtocol.DSH || profile.protocol.isAcp || action == "reject_option") {
               return false
             }
           }
