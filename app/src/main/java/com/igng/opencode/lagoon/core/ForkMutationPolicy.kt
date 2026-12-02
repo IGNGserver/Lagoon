@@ -28,7 +28,7 @@ private fun LagoonState.forkBoundaryFor(messageId: String): ForkBoundary? {
 
 internal fun LagoonState.canForkSession(): Boolean = connected && !cached && !degraded && server?.effectiveEnabled == true &&
   session != null && tasks[sessionId]?.active != true && tasks[sessionId]?.uncertain != true && capabilities.fork && !pending("fork") && !pending("send") &&
-  uncertainForks.none { it.sameSource(this) }
+  uncertainForks.none { it.sameSource(this) } && dshWorkspaceRecovery() == null
 
 internal fun LagoonState.forkTarget(messageId: String): ForkMutationTarget? {
   if (!canForkSession() || !capabilities.historicalFork) return null
@@ -40,7 +40,8 @@ internal fun LagoonState.canConfirmFork(target: ForkMutationTarget): Boolean = c
   (target.boundary == null || capabilities.historicalFork)
 
 /** Reconnecting or moving to an aggregate view is not acknowledgement of a delivered mutation. */
-internal fun LagoonState.withForkUncertaintyFrom(previous: LagoonState): LagoonState = copy(uncertainForks = previous.uncertainForks)
+internal fun LagoonState.withMutationRecoveryFrom(previous: LagoonState): LagoonState =
+  copy(uncertainForks = previous.uncertainForks, dshWorkspaceRecoveries = previous.dshWorkspaceRecoveries)
 
 /** A read receipt is issued only for the exact original Host connection, never a retry request. */
 internal class ForkInspection internal constructor(

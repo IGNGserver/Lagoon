@@ -1,5 +1,9 @@
 package com.igng.opencode.lagoon.core.ssh
 
+import com.igng.opencode.lagoon.core.DeviceStore
+import com.igng.opencode.lagoon.core.DeviceHarness
+import com.igng.opencode.lagoon.core.FakeSharedPreferences
+
 import com.igng.opencode.lagoon.core.HarnessConfig
 import com.igng.opencode.lagoon.core.HarnessProtocol
 import com.igng.opencode.lagoon.core.OpenCodeSshRegistration
@@ -41,6 +45,55 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SshRuntimeRefactorTest {
+  @Test fun changingOneHarnessOrTheEndpointInvalidatesOnlyTheCorrectLeases() {
+    val store = DeviceStore(FakeSharedPreferences(), FakeSharedPreferences(), { it }, { it })
+    val dsh = DeviceHarness("dsh", "test", HarnessProtocol.DSH)
+    val codex = DeviceHarness("codex", "test", HarnessProtocol.CODEX)
+    val device = SshDevice("test", "Test", "dev.local", user = "alice", harnesses = listOf(dsh, codex))
+    store.saveDevice(device, SshSecrets(password = "fixture"))
+    val manager = SshHostManager(store)
+    try {
+      val first = manager.client(dsh.toProfile(device))
+      val sibling = manager.client(codex.toProfile(device))
+      store.saveDevice(device.copy(harnesses = listOf(dsh.copy(enabled = false), codex)))
+      manager.closeHarness(dsh.id)
+      assertTrue(first.isClosed)
+      assertFalse(sibling.isClosed)
+      assertTrue(runCatching { manager.client(dsh.toProfile(device)) }.exceptionOrNull() is SshFailure)
+
+      store.saveDevice(device)
+      manager.retryDevice(device.id)
+      val recovered = manager.client(dsh.toProfile(device))
+      assertFalse(recovered.isClosed)
+      assertFalse(sibling.isClosed)
+
+      val moved = device.copyEndpoint(host = "new-dev.local")
+      store.saveDevice(moved)
+      manager.replaceDevice(device.id)
+      assertTrue(recovered.isClosed)
+      assertTrue(sibling.isClosed)
+      assertTrue(runCatching { manager.client(codex.toProfile(device)) }.exceptionOrNull() is SshFailure)
+      assertFalse(manager.client(codex.toProfile(moved)).isClosed)
+    } finally { manager.closeAll() }
+  }
+
+  @Test fun deviceHandshakeAuthenticatesAndClosesWithoutRunningHarnessDiscovery() = runBlocking {
+    val wire = FakeChannel()
+    val ssh = FakeSsh(wire)
+    val key = PresentedSshHostKey("ssh-ed25519", "SHA256:pinned")
+    val device = DeviceStore(FakeSharedPreferences(), FakeSharedPreferences(), { it }, { it })
+    val manager = SshHostManager(device, FakeFactory(ssh, key))
+    try {
+      val config = SshHostConfig("test", "Test", "dev.local", user = "alice",
+        hostKeyType = key.type, hostKeyFingerprint = key.fingerprint)
+      manager.testDeviceHandshake(config, SshSecrets(password = "fixture"))
+      assertTrue(ssh.isClosed)
+    } finally {
+      wire.close()
+      manager.closeAll()
+    }
+  }
+
   @Test fun stdioRpcTransportEmitsLiveStatusTransitionsAndUsesDynamicLabel() = runBlocking {
     val wire = FakeChannel()
     val ssh = FakeSsh(wire)

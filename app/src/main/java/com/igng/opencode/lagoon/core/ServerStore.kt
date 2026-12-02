@@ -98,7 +98,8 @@ class ServerStore internal constructor(
             json.optLong("finished").takeIf { it > 0 },
             json.optLong("activeAt", -1),
             json.optBoolean("uncertain"),
-            json.optBoolean("pendingInput")
+            json.optBoolean("pendingInput"),
+            json.str("turnId").takeIf(String::isNotBlank)
           )
         }
       }
@@ -155,7 +156,7 @@ class ServerStore internal constructor(
         key,
         JSONObject().put("phase", next.phase.name).put("detail", next.detail)
           .put("since", next.since).put("finished", next.finishedAt).put("activeAt", next.activeAt)
-          .put("uncertain", next.uncertain).put("pendingInput", next.pendingInput).toString()
+          .put("uncertain", next.uncertain).put("pendingInput", next.pendingInput).put("turnId", next.turnId).toString()
       ).putLong("taskTime:$id:${observed.sessionId}", observedAt)
       if (parent != null) {
         parentsMap[state.sessionId] = parent

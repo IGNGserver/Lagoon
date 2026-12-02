@@ -130,8 +130,10 @@ fun ChatScreen(
   var activityGroup by remember(state.serverId, state.sessionId) { mutableStateOf<TranscriptRow?>(null) }
   var activityItem by remember(state.serverId, state.sessionId) { mutableStateOf<TranscriptRow?>(null) }
   var queuedAction by remember(state.serverId, state.sessionId) { mutableStateOf<TranscriptRow?>(null) }
-  var queuedEdit by remember(state.serverId, state.sessionId) { mutableStateOf<TranscriptRow?>(null) }
-  var queuedText by remember(state.serverId, state.sessionId) { mutableStateOf("") }
+  var showQueuedEdit by rememberSaveable(state.serverId, state.sessionId) { mutableStateOf(false) }
+  val queueTarget = state.serverId?.let { server -> state.sessionId?.let { SessionTarget(server, it) } }
+  val queuedEdit = queueTarget?.let(state.queueEditDrafts::get)
+  val queueEditPending = state.pending("queue-edit")
   var childContinue by remember(state.serverId, state.sessionId) { mutableStateOf(false) }
   var childText by remember(state.serverId, state.sessionId) { mutableStateOf("") }
   var goalDialog by remember(state.serverId, state.sessionId) { mutableStateOf(false) }
@@ -142,6 +144,9 @@ fun ChatScreen(
   var revertMessage by remember(state.serverId, state.sessionId) { mutableStateOf<String?>(null) }
   var timelineTarget by remember(state.serverId, state.sessionId) { mutableStateOf<TimelineMutationTarget?>(null) }
   var forkTarget by remember { mutableStateOf<ForkMutationTarget?>(null) }
+  LaunchedEffect(chromeState.dshWorkspaceRecovery()?.sessionId) {
+    if (chromeState.dshWorkspaceRecovery() != null) forkTarget = null
+  }
   var restoreTimeline by remember(state.serverId, state.sessionId) { mutableStateOf(false) }
   val activity = remember(state.sessions, state.presentedTasks, state.shells, state.parents, state.sessionId) { state.sessionActivity() }
   val transcriptList = rememberLazyListState()
@@ -157,7 +162,7 @@ fun ChatScreen(
     menu = false
     sheet = ChatSheet.ACTIVITY
   }
-  val modal = sheet != null || menu || rename || deleteTarget != null || composerModal || requestModal || activityGroup != null || state.shellOutput != null || revertMessage != null || forkTarget != null || restoreTimeline || goalDialog
+  val modal = sheet != null || menu || rename || deleteTarget != null || composerModal || requestModal || activityGroup != null || state.shellOutput != null || revertMessage != null || forkTarget != null || restoreTimeline || goalDialog || (showQueuedEdit && queuedEdit != null)
   DisposableEffect(modal) { onModal(modal); onDispose { onModal(false) } }
   fun openFile(path: String) { sheet = ChatSheet.FILES; controller.readFile(path) }
   if (session == null) {
@@ -212,6 +217,10 @@ fun ChatScreen(
           }
         }
         ConnectionStrip(chromeState, controller, onOpenDevice = onOpenDevice, onSshAction = onSshAction)
+        if (queuedEdit != null && !showQueuedEdit) {
+          HyperTextAction("打开排队消息草稿", modifier = Modifier.padding(horizontal = 16.dp), onClick = { showQueuedEdit = true })
+        }
+        DshWorkspaceRecoveryNotice(chromeState, controller, interactive)
         val transcriptStatus = chromeState.resource("messages")
         if (transcriptStatus.state == ResourceState.STALE || transcriptStatus.state == ResourceState.ERROR) {
           Text(
@@ -312,18 +321,41 @@ fun ChatScreen(
       Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(row.text, maxLines = 3, overflow = TextOverflow.Ellipsis, style = MiuixTheme.textStyles.body2)
         HyperButton(text = "立即插话", onClick = { controller.updateQueued(itemId, QueueAction.Steer); queuedAction = null }, modifier = Modifier.fillMaxWidth())
-        HyperButton(text = "编辑", variant = HyperButtonVariant.SECONDARY, onClick = { queuedAction = null; queuedEdit = row; queuedText = row.text }, modifier = Modifier.fillMaxWidth())
+        HyperButton(text = "编辑", variant = HyperButtonVariant.SECONDARY, onClick = {
+          queuedAction = null
+          controller.openQueueEdit(itemId, row.text, row.attachments)
+          showQueuedEdit = true
+        }, modifier = Modifier.fillMaxWidth())
         HyperButton(text = "撤回", variant = HyperButtonVariant.DESTRUCTIVE, onClick = { controller.updateQueued(itemId, QueueAction.Remove); queuedAction = null }, modifier = Modifier.fillMaxWidth())
       }
     }
   }
-  queuedEdit?.let { row ->
-    SuperDialog(title = "编辑排队消息", show = true, onDismissRequest = { queuedEdit = null }) {
-      Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        TextField(value = queuedText, onValueChange = { queuedText = it }, label = "消息内容")
-        DialogActions("取消", { queuedEdit = null }, "保存", queuedText.isNotBlank()) {
-          controller.updateQueued(row.key.removePrefix("user:"), QueueAction.Edit(queuedText.trim()))
-          queuedEdit = null
+  if (showQueuedEdit && queuedEdit != null) {
+    val locked = queuedEdit.edit.replacement != null
+    SuperDialog(title = "编辑排队消息", show = true, onDismissRequest = { showQueuedEdit = false }) {
+      Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()).padding(top = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TextField(value = queuedEdit.edit.text, onValueChange = {
+          if (!queueEditPending && !locked) controller.updateQueueEdit(queueTarget, it)
+        }, label = "消息内容", singleLine = false)
+        if (queuedEdit.edit.text != queuedEdit.original) {
+          SelectionContainer { Text(queuedEdit.original, style = MiuixTheme.textStyles.footnote2) }
+        }
+        queuedEdit.attachments.forEach { attachment ->
+          if (attachment.url.startsWith("data:image/")) AttachmentView(attachment) { }
+          else Text(attachment.name.ifBlank { "原消息附件" }, style = MiuixTheme.textStyles.footnote2)
+        }
+        queuedEdit.error?.let { Text(it, color = HyperTheme.colors.error, style = MiuixTheme.textStyles.footnote2) }
+        if (!queueEditPending) {
+          HyperTextAction("丢弃草稿", onClick = {
+            controller.discardQueueEdit(queueTarget)
+            showQueuedEdit = false
+          })
+        }
+        val submitLabel = if (queueEditPending) "正在核对…" else if (locked) "核对并重试" else "保存"
+        DialogActions("稍后处理", { showQueuedEdit = false }, submitLabel,
+          state.connected && !queueEditPending && (queuedEdit.edit.text.isNotBlank() || queuedEdit.attachments.isNotEmpty())) {
+          controller.saveQueueEdit(queueTarget)
         }
       }
     }
@@ -906,6 +938,7 @@ fun DraftScreen(
       }
     })
     ConnectionStrip(state, controller)
+    DshWorkspaceRecoveryNotice(state, controller, interactive)
     Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 32.dp), contentAlignment = Alignment.Center) {
       Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text("要做点什么？", style = MiuixTheme.textStyles.title3)
@@ -921,7 +954,8 @@ fun DraftScreen(
         )
       }
     }
-    ChatComposer(state, controller, interactive, { composerModal = it }, busy = state.pending("create"), actionKey = "create", ready = state.project != null,
+    ChatComposer(state, controller, interactive, { composerModal = it }, busy = state.pending("create"), actionKey = "create",
+      ready = state.project != null && state.dshWorkspaceRecovery() == null,
       // Switching harness from this page must not reset the composer: the text belongs to the
       // draft, not to one server. The page key (draft nonce) still isolates separate drafts.
       resetKey = DRAFT_SESSION,
@@ -930,6 +964,18 @@ fun DraftScreen(
       onSend = { text, _ -> controller.startSession("", text, state.agent.takeIf { state.agentChanged }, state.model.takeIf { state.modelChanged }) })
   }
   if (targetPicker) DraftDestinationSheet(state, controller, profileIds, onSwitchServer) { targetPicker = false }
+}
+
+@Composable
+private fun DshWorkspaceRecoveryNotice(state: LagoonState, controller: LagoonController, interactive: Boolean) {
+  val recovery = state.dshWorkspaceRecovery() ?: return
+  val canRead = interactive && state.connected && !state.pending("create") && !state.pending("fork") &&
+    !state.pending("dsh-workspace-recovery")
+  val detail = listOfNotNull("会话已创建，工作区挂接失败", recovery.sessionId, recovery.lookupError).joinToString("\n")
+  HyperInlineNotice(detail, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+    type = MiuixToastType.WARNING,
+    action = if (recovery.session == null) "重新核对" else "打开会话",
+    onAction = if (canRead) ({ controller.recoverDshWorkspaceSession(recovery) }) else null)
 }
 
 /** “服务器 · 工作区” under a chat title, led by the session's live state (running spinner / waiting / failed). */
@@ -1035,12 +1081,27 @@ fun MiuixPermissionCard(request: PermissionRequest, controller: LagoonController
       )
       Spacer(Modifier.height(10.dp))
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      HyperButton(text = "拒绝", variant = HyperButtonVariant.SECONDARY, onClick = { controller.replyPermission(request, "reject") }, enabled = !pending, modifier = Modifier.weight(1f))
-      HyperButton(text = if (request.manualOnly) "同意上述授权" else "允许一次", onClick = { controller.replyPermission(request, "once") }, enabled = !pending, loading = pending, modifier = Modifier.weight(1f))
-    }
-    if (request.always.isNotEmpty()) {
-      HyperTextAction(text = "始终允许并保存规则…", enabled = !pending, onClick = { confirmSave = true }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+    val options = request.options
+    if (options != null) {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        options.forEach { option ->
+          HyperButton(
+            text = option.name,
+            variant = if (option.kind.startsWith("reject_")) HyperButtonVariant.SECONDARY else HyperButtonVariant.PRIMARY,
+            onClick = { controller.replyPermission(request, option.optionId) },
+            enabled = !pending,
+            modifier = Modifier.fillMaxWidth()
+          )
+        }
+      }
+    } else {
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        HyperButton(text = "拒绝", variant = HyperButtonVariant.SECONDARY, onClick = { controller.replyPermission(request, "reject") }, enabled = !pending, modifier = Modifier.weight(1f))
+        HyperButton(text = if (request.manualOnly) "同意上述授权" else "允许一次", onClick = { controller.replyPermission(request, "once") }, enabled = !pending, loading = pending, modifier = Modifier.weight(1f))
+      }
+      if (request.always.isNotEmpty()) {
+        HyperTextAction(text = "始终允许并保存规则…", enabled = !pending, onClick = { confirmSave = true }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+      }
     }
   }
 }
@@ -1239,12 +1300,17 @@ private fun ChatComposer(
   // Like the official composer, a prompt typed while the agent works steers the running turn.
   // While the server is connecting or retrying, a typed prompt is held and delivered once it answers.
   val queueing = actionKey == "send" && state.canQueueSend
-  val canSend = ready && !sending && !state.pending("revert") && !state.pending("unrevert") && hasContent && (state.connected || queueing && value.text.isNotBlank())
+  val unsupportedImages = !state.capabilities.imageInput && state.attachments.any { it.image }
+  val unsupportedReferences = !state.capabilities.fileReferences && state.references.isNotEmpty()
+  val canSend = ready && !sending && !state.pending("revert") && !state.pending("unrevert") &&
+    hasContent && !unsupportedImages && !unsupportedReferences && (state.connected || queueing && value.text.isNotBlank())
   val muted = MiuixTheme.colorScheme.onSurfaceVariantSummary
   val hint = when {
     queueing -> "未连接 · 现在发送，连接恢复后会自动发出"
     !state.connected -> if (state.loading) "正在连接…草稿会保留" else "离线 · 草稿保留，恢复连接后可发送"
     sending -> "正在发送…"
+    unsupportedImages -> "当前连接不支持图片，移除图片后可发送"
+    unsupportedReferences -> "当前连接不支持文件引用，移除引用后可发送"
     state.attachments.any { it.image } && state.modelCatalog.firstOrNull { it.choice.modelId == state.model?.modelId && it.choice.providerId == state.model?.providerId }?.imageInput == false -> "当前模型不支持图片，发送前请换一个模型"
     else -> null
   }
@@ -1252,7 +1318,9 @@ private fun ChatComposer(
     Box {
       HyperIconButton(QoderGlyph.PLUS, "添加图片或文件", { attachMenu = true }, enabled = !sending && interactive, backgroundColor = Color.Transparent)
       MenuPopup(attachMenu, { attachMenu = false }, listOf(MenuSection(listOfNotNull(
-        MenuAction("图片", MiuixIcons.Image) { images.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+        if (state.capabilities.imageInput && (state.server?.protocol?.isAcp != true || state.connected)) MenuAction("图片", MiuixIcons.Image) {
+          images.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        } else null,
         MenuAction("手机文件", MiuixIcons.File) { documents.launch(arrayOf("*/*")) },
         onServerFile?.let { MenuAction("服务器文件", MiuixIcons.Folder, onClick = it) }
       ))), alignment = PopupPositionProvider.Align.Start)

@@ -217,22 +217,19 @@ class MainActivity : ComponentActivity() {
         when (failure.kind) {
           SshFailureKind.HOST_KEY_UNKNOWN, SshFailureKind.HOST_KEY_CHANGED -> {
             val expected = device.toHostConfig()
-            val presented = failure.presentedKey
-            if (presented != null) {
-              pendingSshTrust = PendingSshDeviceTrust(deviceId, expected, presented, refreshAfterTrust = false)
-            } else {
-              scope.launch {
-                try {
-                  val probed = controller.probeSshHostKey(expected)
-                  if (controller.device(deviceId)?.toHostConfig() == expected) {
-                    pendingSshTrust = PendingSshDeviceTrust(deviceId, expected, probed, refreshAfterTrust = false)
-                  }
-                } catch (cancel: CancellationException) {
-                  throw cancel
-                } catch (error: Exception) {
-                  globalMessage = userFacingError(error, "读取主机指纹失败")
-                  globalMessageType = MiuixToastType.ERROR
+            scope.launch {
+              try {
+                // A banner can outlive the SSH connection that produced its fingerprint.
+                val probed = controller.probeSshHostKey(expected)
+                check(controller.device(deviceId)?.toHostConfig() == expected) {
+                  "设备设置已变化，请重新核对主机指纹"
                 }
+                pendingSshTrust = PendingSshDeviceTrust(deviceId, expected, probed, refreshAfterTrust = false)
+              } catch (cancel: CancellationException) {
+                throw cancel
+              } catch (error: Exception) {
+                globalMessage = userFacingError(error, "读取主机指纹失败")
+                globalMessageType = MiuixToastType.ERROR
               }
             }
           }
@@ -745,11 +742,12 @@ class MainActivity : ComponentActivity() {
                 onAccept = {
                   pendingSshTrust = null
                   try {
+                    controller.confirmSshDeviceHostKey(pending.deviceId, pending.expected, pending.key)
                     if (pending.refreshAfterTrust) {
-                      controller.confirmSshDeviceHostKey(pending.deviceId, pending.expected, pending.key)
                       refreshDevice(pending.deviceId)
                     } else {
-                      controller.trustPresentedHostKeyAndRetry(pending.deviceId, pending.key)
+                      globalMessage = "已信任主机指纹，正在重新连接"
+                      globalMessageType = MiuixToastType.SUCCESS
                     }
                   } catch (error: Exception) {
                     if (error is CancellationException) throw error

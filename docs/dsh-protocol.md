@@ -1,5 +1,7 @@
 # DeepSeek Harness 协议适配（dsh web）
 
+> v6 起的连接入口见 [设备模型](DEVICE_MODEL.md) 与 [SSH 设备](SSH_HOSTS.md)。本文中的 Remote 配对、签名密钥模式和凭据落盘记录适用于旧版。当前 SSH 从启动记录读取令牌，浏览器 Cookie 仅保留在对应运行链路的内存中。旧令牌被拒后，旧 Cookie 只尝试一次，并通过受保护读取确认可用。两者均失效时，同一 Harness 会重读启动记录。
+
 本文记录 Lagoon 的 DSH 适配所依赖的 Host 契约。所有条目都在真实实例上核对过：
 `@deepseek-ai/dsh@0.2.0-rc.2`（npm `latest`）与源码 `deepseek-ai/deepseek-harness` master
 （2026-10 的 `0.2.1-rc.2` 线）。DSH 处于 developer preview，协议可能破坏性变化；本文件

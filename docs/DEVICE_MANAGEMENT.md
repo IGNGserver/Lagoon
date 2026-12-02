@@ -39,7 +39,7 @@ Harness 详情（路由一层，id = HarnessId）
   协议 / 所属设备 / 连接状态与重试
   协议专属配置：
     • DSH：启动命令、默认工作目录、主机扩展、模型密钥、自定义模型服务商
-    • OpenCode Native：注册文件路径、服务状态、「启动或重启服务」
+    • OpenCode Native：注册文件路径、服务状态。默认注册支持「启动服务」和「重启服务」，自定义注册提供刷新和外部管理说明。
     • Codex / Antigravity / OpenCode ACP：状态与能力边界
   使用方式：所属设备组、任务通知、新会话默认值（严格绑定当前 harnessId）、模型显示（严格绑定当前 harnessId）
   从此设备移除这个 Harness

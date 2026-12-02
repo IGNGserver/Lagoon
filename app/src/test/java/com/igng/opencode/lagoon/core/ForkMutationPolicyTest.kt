@@ -31,12 +31,12 @@ class ForkMutationPolicyTest {
   @Test fun reconnectAndAggregateStateReplacementCannotAcknowledgeUnknownCreation() {
     val base = state(); val target = base.forkTarget("native-user-id")!!
     val locked = base.copy(uncertainForks = listOf(target))
-    val aggregate = LagoonState(profiles = base.profiles, allServers = true).withForkUncertaintyFrom(locked)
+    val aggregate = LagoonState(profiles = base.profiles, allServers = true).withMutationRecoveryFrom(locked)
     assertEquals(listOf(target), aggregate.uncertainForks)
-    val reconnected = state().withForkUncertaintyFrom(aggregate)
+    val reconnected = state().withMutationRecoveryFrom(aggregate)
     assertFalse(reconnected.canForkSession())
     assertTrue(reconnected.copy(profiles = listOf(profile.copy(url = "https://another-host.example/"))).canForkSession())
-    assertFalse(state().withForkUncertaintyFrom(reconnected).canForkSession())
+    assertFalse(state().withMutationRecoveryFrom(reconnected).canForkSession())
   }
 
   @Test fun capturedBoundaryRejectsChangedRowSessionAndSameIdRoute() {

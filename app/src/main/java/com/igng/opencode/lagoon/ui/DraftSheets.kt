@@ -106,6 +106,12 @@ internal fun DraftDestinationSheet(
           style = MiuixTheme.textStyles.footnote2.copy(color = muted)
         )
       }
+      state.workspaceCatalogNotice?.let { notice ->
+        item {
+          Text(notice, Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            style = MiuixTheme.textStyles.footnote2.copy(color = muted))
+        }
+      }
       val registeredKeys = uniqueListKeys(registered) { "workspace:${it.id}" }
       itemsIndexed(registered, key = { index, _ -> registeredKeys[index] }) { _, workspace ->
         DraftWorkspaceRow(state, workspace) { controller.chooseWorkspace(workspace.project); onDismiss() }

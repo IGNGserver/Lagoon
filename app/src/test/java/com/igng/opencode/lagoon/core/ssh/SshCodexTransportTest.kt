@@ -54,6 +54,12 @@ class SshCodexTransportTest {
     assertEquals("Unsupported server request", rejected.getJSONObject("error").getString("message"))
     assertFalse(rejected.has("result"))
     assertTrue(runCatching { transport.respondError(42.0, -32601, "bad") }.isFailure)
+    val release = async(Dispatchers.IO) { transport.unsubscribe("t") }
+    val unsubscribe = wire.next()
+    assertEquals("thread/unsubscribe", unsubscribe.getString("method"))
+    assertEquals("t", unsubscribe.getJSONObject("params").getString("threadId"))
+    wire.write(JSONObject().put("id", unsubscribe.get("id")).put("result", JSONObject().put("status", "unsubscribed")))
+    withTimeout(3_000) { release.await() }
     assertEquals(SshExecutableSearch.prologue + "\nexec codex app-server --listen stdio://", ssh.script)
     transport.close()
     assertTrue(wire.closed.get())

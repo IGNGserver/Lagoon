@@ -22,7 +22,7 @@ data class ServerCredentials(
   val cookie: String = ""
 )
 
-data class ApiPage<T>(val items: List<T>, val next: String? = null)
+data class ApiPage<T>(val items: List<T>, val next: String? = null, val notice: String? = null)
 
 /** One `/api/event` frame: `type`, its `data` as [properties], the event `location` and `created` time. */
 data class ServerEvent(val id: String = "", val directory: String, val type: String, val properties: JSONObject, val created: Long = 0)
@@ -87,14 +87,19 @@ class OpenCodeApi internal constructor(
   @Volatile private var displayProjects: List<Project>? = null
   @Volatile private var displayProjectsAt = 0L
   @Volatile private var displayProjectsFailedAt = 0L
-  override fun capabilities(): ApiCapabilities = discoveredCapabilities ?: ApiCapabilities.BASELINE
+  override fun capabilities(): ApiCapabilities = discoveredCapabilities ?: ApiCapabilities.UNKNOWN_NATIVE
 
   /** Reads the instance's own OpenAPI document once; routes that moved between 2.0.x releases are taken from it. */
   override suspend fun discoverCapabilities(): ApiCapabilities {
     discoveredCapabilities?.let { return it }
     val document = try { obj("openapi.json") } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-      catch (error: Exception) { Diagnostics.warn("OpenCodeApi", "无法读取 /openapi.json，按 2.x 最新契约处理", error); null }
-    return (if (document == null) ApiCapabilities.BASELINE else ApiCapabilities.fromDocument(document)).also { discoveredCapabilities = it }
+      catch (error: Exception) {
+        Diagnostics.warn("OpenCodeApi", "暂时无法读取 OpenCode 能力", error)
+        return capabilities()
+      }
+    val resolved = ApiCapabilities.fromDocument(document)
+    if (resolved.documented) discoveredCapabilities = resolved
+    return resolved
   }
 
   init {
@@ -141,7 +146,9 @@ class OpenCodeApi internal constructor(
       }
   }
 
-  private suspend fun request(method: String, path: String, query: Map<String, String> = emptyMap(), body: JSONObject? = null): String {
+  private suspend fun request(method: String, path: String, query: Map<String, String> = emptyMap(), body: JSONObject? = null,
+    successStatus: Int? = null
+  ): String {
     val normalizedMethod = requireNativeHttpMethod(method)
     val requestBody = if (normalizedMethod == "GET" || normalizedMethod == "DELETE" && body == null) null
       else (body?.toString() ?: "{}").toByteArray(Charsets.UTF_8)
@@ -158,9 +165,13 @@ class OpenCodeApi internal constructor(
     val responseBody = response.body.toString(Charsets.UTF_8)
     if (response.statusCode !in 200..299) {
       val error = runCatching { JSONObject(responseBody) }.getOrNull()
+      val messageNotFound = error?.opt("_tag") == "MessageNotFoundError"
       throw ApiException(response.statusCode, httpErrorMessage(response.statusCode, responseBody),
-        code = (error?.opt("name") as? String)?.takeIf { it == "WorktreeError" },
-        details = error?.optJSONObject("data"))
+        code = if (messageNotFound) "MessageNotFoundError" else (error?.opt("name") as? String)?.takeIf { it == "WorktreeError" },
+        details = if (messageNotFound) error else error?.optJSONObject("data"))
+    }
+    if (successStatus != null && response.statusCode != successStatus) {
+      throw ApiException(502, "服务器未返回预期确认")
     }
     return responseBody
   }
@@ -447,7 +458,15 @@ class OpenCodeApi internal constructor(
     }
     return fork
   }
-  override suspend fun abort(session: Session) { request("POST", sessionPath(session.id, "/interrupt")) }
+  override suspend fun abort(session: Session): StopResult {
+    val response = request("POST", sessionPath(session.id, "/interrupt"))
+    if (response.isBlank()) return StopResult.REQUESTED // Older native service versions return 204.
+    return when (JSONObject(response).opt("interrupted")) {
+      true -> StopResult.INTERRUPTED
+      false -> StopResult.NOT_INTERRUPTED
+      else -> throw ApiException(502, "停止结果未确认，请刷新会话")
+    }
+  }
   /**
    * Official compaction admission: a client-minted id makes a repeated tap idempotent, and `steer` runs
    * the compaction at the next step boundary instead of queueing behind pending prompts.
@@ -466,30 +485,97 @@ class OpenCodeApi internal constructor(
   }
 
   /**
-   * Queued input control (`session.inbox.update` / `session.inbox.cancel`). OpenCode has no in-place
-   * edit: the official semantic for "edit a queued prompt" is cancel plus re-admit, so the original
-   * attachments are read back first and travel with the replacement.
+   * Queued input control. An edit is two writes, so keep the prepared replacement and reconcile
+   * the old input before re-admitting.
    */
   override suspend fun updateQueue(sessionId: String, itemId: String, action: QueueAction): Boolean {
     val path = "api/session/${segment(sessionId)}/inbox/${segment(itemId)}"
     return when (action) {
       QueueAction.Steer -> { request("PATCH", path, body = JSONObject().put("delivery", Delivery.STEER.wire)); true }
       QueueAction.Remove -> { request("DELETE", path); true }
-      is QueueAction.Edit -> editQueued(sessionId, itemId, path, action.text)
+      is QueueAction.Edit -> withContext(Dispatchers.IO) { editQueued(sessionId, itemId, path, action) }
     }
   }
-  private suspend fun editQueued(sessionId: String, itemId: String, path: String, text: String): Boolean {
-    // Read the admitted payload before cancelling it: the files are already resolved on the server and
-    // are the only copy of what the user attached.
-    val previous = withContext(Dispatchers.IO) {
-      dataArray(obj("api/session/${segment(sessionId)}/inbox")).objects().firstOrNull { it.str("id") == itemId }
-        ?.obj("payload")?.optJSONArray("files")
+  private suspend fun editQueued(sessionId: String, itemId: String, path: String, action: QueueAction.Edit): Boolean {
+    val replacement = action.replacement ?: run {
+      val original = exactInboxItem(sessionId, itemId)
+      if (original == null) {
+        val delivered = exactHistoryItem(sessionId, itemId) != null
+        throw ApiException(409, if (delivered) "原消息已进入会话，编辑草稿已保留" else "原排队消息已消失，编辑草稿已保留")
+      }
+      QueuedPromptReplacement.prepare(sessionId, itemId, original, action).also { action.replacement = it }
     }
-    request("DELETE", path)
-    val body = JSONObject().put("id", MessageIds.ascending()).put("text", text).put("delivery", Delivery.QUEUE.wire)
-    if (previous != null && previous.length() > 0) body.put("files", previous)
-    retryOnce { request("POST", sessionPath(sessionId, "/prompt"), body = body) }
+    check(replacement.sessionId == sessionId && replacement.itemId == itemId) { "编辑会话已切换" }
+    if (replacement.phase == QueueCancelPhase.PREPARED) {
+      // Check that this server provides exact history evidence before changing the pending row.
+      if (exactHistoryItem(sessionId, itemId) != null) {
+        throw ApiException(409, "原消息已进入会话，编辑草稿已保留")
+      }
+      // A transport failure can occur after DELETE reached the server. Never replay that write.
+      replacement.phase = QueueCancelPhase.UNKNOWN
+      try {
+        request("DELETE", path, successStatus = 204)
+        replacement.phase = QueueCancelPhase.ACKNOWLEDGED
+      } catch (cancel: CancellationException) {
+        throw cancel
+      } catch (_: IOException) {
+        // Inspect both views below even when the cancellation receipt was lost.
+      }
+    }
+    if (replacement.phase != QueueCancelPhase.CONFIRMED) {
+      // OpenCode 2.2.6 serializes cancel/promotion, but also returns 204 for a cancel conflict.
+      // Its durable InboxDelivered projector removes the inbox row and inserts the history
+      // message in one transaction. Reading inbox first and exact history second distinguishes
+      // that committed promotion from cancellation.
+      val pending = exactInboxItem(sessionId, itemId) != null
+      val delivered = exactHistoryItem(sessionId, itemId) != null
+      if (delivered) throw ApiException(409, "原消息已进入会话，编辑草稿已保留")
+      if (pending || replacement.phase != QueueCancelPhase.ACKNOWLEDGED) {
+        throw ApiException(409, "无法确认原消息已撤回，编辑草稿已保留，请核对会话和排队消息")
+      }
+      replacement.phase = QueueCancelPhase.CONFIRMED
+    }
+    val body = replacement.body
+    val response = try {
+      retryOnce { request("POST", sessionPath(sessionId, "/prompt"), body = body) }
+    } catch (cancel: CancellationException) {
+      throw cancel
+    } catch (error: IOException) {
+      // The server explicitly distinguishes a conflict from a repeated admitted input.
+      if (error is ApiException) throw error
+      null
+    }
+    val receipt = response?.let { runCatching { JSONObject(it).optJSONObject("data") }.getOrNull() }
+    if (receipt?.let(replacement::matchesReceipt) == true) return true
+    val inboxItem = exactInboxItem(sessionId, action.replacementId)
+    val admitted = if (inboxItem != null) replacement.matchesInbox(inboxItem)
+      else exactHistoryItem(sessionId, action.replacementId)?.let(replacement::matchesHistory) == true
+    if (!admitted) throw ApiException(502, "新消息的准入结果未确认，编辑草稿已保留", code = "delivery/unknown")
     return true
+  }
+
+  private suspend fun exactInboxItem(sessionId: String, itemId: String): JSONObject? {
+    val items = obj(sessionPath(sessionId, "/inbox")).optJSONArray("data")
+      ?: throw ApiException(502, "无法核对原会话的排队消息")
+    val matches = items.objects().filter { it.opt("id") == itemId }
+    if (matches.size > 1 || matches.any { it.opt("sessionID") != sessionId }) {
+      throw ApiException(502, "排队消息与原会话不匹配")
+    }
+    return matches.singleOrNull()
+  }
+
+  private suspend fun exactHistoryItem(sessionId: String, itemId: String): JSONObject? {
+    val item = try {
+      obj(sessionPath(sessionId, "/message/${segment(itemId)}")).optJSONObject("data")
+    } catch (error: ApiException) {
+      if (error.status == 404 && error.code == "MessageNotFoundError" &&
+        error.details?.opt("sessionID") == sessionId && error.details.opt("messageID") == itemId) return null
+      throw error
+    }
+    if (item == null || item.opt("id") != itemId || item.has("sessionID") && item.opt("sessionID") != sessionId) {
+      throw ApiException(502, "无法核对原会话的消息历史")
+    }
+    return item
   }
 
   /**
@@ -537,14 +623,13 @@ class OpenCodeApi internal constructor(
     }
   }
   /**
-   * The official client retries an admission once with the same id. Only a transport failure is
-   * retried; if that retry reports a conflict, the first attempt already admitted this id.
+   * Retry a lost transport receipt once with the same id. An HTTP error remains authoritative.
    */
-  private suspend fun retryOnce(block: suspend () -> Unit) {
-    try { block() } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+  private suspend fun <T> retryOnce(block: suspend () -> T): T {
+    return try { block() } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
     catch (error: IOException) {
       if (error is ApiException) throw error
-      try { block() } catch (conflict: ApiException) { if (conflict.status != 409) throw conflict }
+      block()
     }
   }
   private fun referenceUri(session: Session, reference: FileReference): String {

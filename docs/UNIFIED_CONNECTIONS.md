@@ -1,5 +1,7 @@
 # 统一连接机制重构
 
+> 本文记录 2026 年 11 月的重构方案。v6 起以 [设备模型](DEVICE_MODEL.md) 和 [设备管理](DEVICE_MANAGEMENT.md) 为准。Remote 与 HTTP 直连的退场记录见 [REMOTE_EOL.md](REMOTE_EOL.md)。
+
 ## 任务与基线
 
 - 用户于 2026-11-09 确认按目标模式依次完成全部七阶段。

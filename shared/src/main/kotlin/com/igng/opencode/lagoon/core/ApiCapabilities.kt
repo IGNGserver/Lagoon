@@ -54,11 +54,15 @@ data class ApiCapabilities(
   /** File browsing is separate from the agent's ability to use files itself. */
   val fileBrowser: Boolean = true,
   val fileSearch: Boolean = true,
-  val fileReferences: Boolean = true
+  val fileReferences: Boolean = true,
+  val imageInput: Boolean = true
 ) {
   fun supports(action: SessionAction) = action in actions
   companion object {
-    /** The current 2.x contract, used when the document cannot be read. */
+    /** Capabilities common to the native service versions, before reading their documents. */
+    val UNKNOWN_NATIVE = ApiCapabilities()
+
+    /** The current 2.x contract for fixtures that explicitly model a modern instance. */
     val BASELINE = ApiCapabilities(
       actions = mapOf(
         SessionAction.RENAME to ActionEndpoint("PATCH", "api/session/{id}"),
@@ -71,7 +75,7 @@ data class ApiCapabilities(
     )
 
     fun fromDocument(document: JSONObject): ApiCapabilities {
-      val paths = document.optJSONObject("paths") ?: return BASELINE
+      val paths = document.optJSONObject("paths") ?: return UNKNOWN_NATIVE
       fun schema(value: JSONObject, depth: Int = 0): JSONObject {
         if (depth >= 15) return JSONObject()
         val ref = value.str("$" + "ref")

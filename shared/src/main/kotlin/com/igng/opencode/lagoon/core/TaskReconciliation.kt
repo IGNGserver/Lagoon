@@ -8,10 +8,8 @@ internal object TaskReconciliation {
   }
 
   /**
-   * [active] is `GET /api/session/active`, the single source of "is this session running"; `null`
-   * means the read failed. [inbox] reports admitted-but-undrained input. Nothing else — shells,
-   * descendant sweeps, directory health — may hold a session open, because a read that cannot cover
-   * every directory would then pin rows in a state the server never reported.
+   * [active] reports observed running sessions. Only a complete read supplies negative evidence
+   * through absence. An observed subset can settle an exact tracked turn using [settled].
    */
   fun reconcile(
     previous: Map<String, TaskState>,
@@ -20,7 +18,10 @@ internal object TaskReconciliation {
     parents: Map<String, String>,
     deleted: Set<String> = emptySet(),
     inbox: PendingInputs.Read = PendingInputs.Read(verified = previous.keys),
-    now: Long = System.currentTimeMillis()
+    now: Long = System.currentTimeMillis(),
+    scope: ActivityScope = ActivityScope.COMPLETE,
+    turns: Map<String, String> = emptyMap(),
+    settled: Map<String, SettledTurn> = emptyMap()
   ): Map<String, TaskState> {
     val identities = sessions.associateBy { it.id }
     val states = previous.filterKeys { it !in deleted }.mapValues { (id, task) ->
@@ -28,7 +29,10 @@ internal object TaskReconciliation {
     }.toMutableMap()
     // A foreground claim is positive evidence, whatever else failed this round.
     active.orEmpty().forEach { id ->
-      states[id] = TaskReducer.status(id, true, states[id], identities[id]?.idle ?: -1).copy(uncertain = false)
+      val turn = turns[id]
+      val previousTask = states[id]?.takeUnless { it.turnId != null && turn != null && it.turnId != turn }
+      val running = TaskReducer.status(id, true, previousTask, identities[id]?.idle ?: -1)
+      states[id] = running.copy(uncertain = false, turnId = turn ?: running.turnId)
     }
     previous.values.sortedByDescending { BackgroundWork.depth(it.sessionId, parents) }.forEach { original ->
       val id = original.sessionId
@@ -55,7 +59,8 @@ internal object TaskReconciliation {
         // The authoritative activity read failed, or this session's identity is not loaded: keep the
         // last claim for the next retry. It is never guessed into a result, and it already stops
         // counting as live for the summary and the row (see `liveTasks`).
-        active == null || session == null -> old.copy(uncertain = true)
+        settled[id]?.let { it.id == old.turnId } == true -> TaskReducer.terminal(id, settled.getValue(id).outcome, old)
+        active == null || session == null || scope != ActivityScope.COMPLETE -> old.copy(uncertain = true)
         settleIdle -> TaskReducer.terminal(id, session.outcome, old)
         else -> old.copy(uncertain = false)
       }

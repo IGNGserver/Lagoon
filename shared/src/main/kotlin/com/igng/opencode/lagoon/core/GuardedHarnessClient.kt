@@ -15,6 +15,7 @@ internal class GuardedHarnessClient(private val access: HarnessLeaseAccess) : Ha
   override fun capabilities(): ApiCapabilities = access.use { it.capabilities() }
   override suspend fun discoverCapabilities(): ApiCapabilities = access.useSuspending { it.discoverCapabilities() }
   override suspend fun health(): String = access.useSuspending { it.health() }
+  override suspend fun healthAfterCatalog(): String = access.useSuspending { it.healthAfterCatalog() }
   override suspend fun projects(): List<Project> = access.useSuspending { it.projects() }
   override suspend fun createCodexProject(path: String): Project? = access.useSuspending { it.createCodexProject(path) }
   override suspend fun openCodeProjects(): List<OpenCodeProjectInfo>? = access.useSuspending { it.openCodeProjects() }
@@ -36,6 +37,10 @@ internal class GuardedHarnessClient(private val access: HarnessLeaseAccess) : Ha
   override suspend fun moveWorkspace(expected: ServerWorkspace, before: ServerWorkspace?): List<String>? =
     access.useSuspending { it.moveWorkspace(expected, before) }
   override suspend fun projectsForDisplay(): List<Project> = access.useSuspending { it.projectsForDisplay() }
+  override suspend fun projectsForDisplay(firstPage: ApiPage<Session>): List<Project> =
+    access.useSuspending { it.projectsForDisplay(firstPage) }
+  override suspend fun displayProjectCatalog(firstPage: ApiPage<Session>): DisplayProjectCatalog =
+    access.useSuspending { it.displayProjectCatalog(firstPage) }
   override suspend fun session(id: String): Session = access.useSuspending { it.session(id) }
   override suspend fun searchSessionContent(query: String): SessionContentSearchResult? =
     access.useSuspending { it.searchSessionContent(query) }
@@ -51,6 +56,8 @@ internal class GuardedHarnessClient(private val access: HarnessLeaseAccess) : Ha
     access.useSuspending { it.messagesPage(id, cursor, size) }
   override suspend fun messageRecords(id: String, cursor: String?, size: Int): ApiPage<MessageRecord> =
     access.useSuspending { it.messageRecords(id, cursor, size) }
+  override suspend fun messageRecords(session: Session, cursor: String?, size: Int): ApiPage<MessageRecord> =
+    access.useSuspending { it.messageRecords(session, cursor, size) }
   override suspend fun inbox(id: String): List<Message> = access.useSuspending { it.inbox(id) }
   override suspend fun composerContext(id: String): ComposerContext = access.useSuspending { it.composerContext(id) }
   override suspend fun updateQueue(sessionId: String, itemId: String, action: QueueAction): Boolean =
@@ -97,6 +104,7 @@ internal class GuardedHarnessClient(private val access: HarnessLeaseAccess) : Ha
     access.useSuspending { it.createProviderRoute(route, displayName, api, baseUrl, apiKeyEnv, modelId, apiKey) }
   override suspend fun hasPendingInput(id: String): Boolean = access.useSuspending { it.hasPendingInput(id) }
   override suspend fun activeSessions(): Set<String> = access.useSuspending { it.activeSessions() }
+  override suspend fun readActivity(tracked: Map<String, TaskState>): ActivityRead = access.useSuspending { it.readActivity(tracked) }
   override suspend fun shells(directory: String): List<ShellJob> = access.useSuspending { it.shells(directory) }
   override suspend fun terminals(scope: TerminalScope): List<NativeTerminal> = access.useSuspending { it.terminals(scope) }
   override suspend fun createTerminal(scope: TerminalScope): NativeTerminal = access.useSuspending { it.createTerminal(scope) }
@@ -128,7 +136,7 @@ internal class GuardedHarnessClient(private val access: HarnessLeaseAccess) : Ha
   override suspend fun deleteSession(session: Session): Unit = access.useSuspending { it.deleteSession(session) }
   override suspend fun forkSession(session: Session): Session = access.useSuspending { it.forkSession(session) }
   override suspend fun forkSession(session: Session, boundary: ForkBoundary): Session = access.useSuspending { it.forkSession(session, boundary) }
-  override suspend fun abort(session: Session): Unit = access.useSuspending { it.abort(session) }
+  override suspend fun abort(session: Session): StopResult = access.useSuspending { it.abort(session) }
   override suspend fun compact(session: Session): Unit = access.useSuspending { it.compact(session) }
   override suspend fun revert(session: Session, messageId: String): Unit = access.useSuspending { it.revert(session, messageId) }
   override suspend fun unrevert(session: Session): Unit = access.useSuspending { it.unrevert(session) }
@@ -153,6 +161,8 @@ internal class GuardedHarnessClient(private val access: HarnessLeaseAccess) : Ha
   override suspend fun pendingPermissions(directory: String): List<PermissionRequest> =
     access.useSuspending { it.pendingPermissions(directory) }
   override suspend fun forms(directory: String): List<QuestionRequest> = access.useSuspending { it.forms(directory) }
+  override suspend fun recoverQuestions(sessionIds: Set<String>): QuestionRecovery =
+    access.useSuspending { it.recoverQuestions(sessionIds) }
   override suspend fun replyPermission(request: PermissionRequest, reply: String): Unit =
     access.useSuspending { it.replyPermission(request, reply) }
   override suspend fun replyQuestion(request: QuestionRequest, answers: List<List<String>>): Unit =

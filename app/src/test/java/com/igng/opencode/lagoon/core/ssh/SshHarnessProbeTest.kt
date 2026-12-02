@@ -1,6 +1,8 @@
 package com.igng.opencode.lagoon.core.ssh
 
 import com.igng.opencode.lagoon.core.*
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -8,6 +10,7 @@ import org.junit.Test
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.nio.file.Files
 import java.util.Base64
 import java.util.concurrent.TimeUnit
@@ -25,9 +28,10 @@ class SshHarnessProbeTest {
     assertEquals(SshDiscoveryState.PRESENT, result.openCode.state)
     assertEquals(DiscoveryCompleteness.COMPLETE, result.completeness)
     assertEquals("discovery-secret", result.openCode.registration?.password)
-    assertEquals(DiscoveryValue.YES, result.openCodeStatus().available)
-    assertEquals(DiscoveryValue.YES, result.openCodeStatus().authenticated)
-    assertTrue(result.openCode.verified)
+    assertEquals(DiscoveryValue.UNKNOWN, result.openCodeStatus().available)
+    assertEquals(DiscoveryValue.UNKNOWN, result.openCodeStatus().authenticated)
+    assertEquals(DiscoveryValue.YES, result.openCodeStatus().listening)
+    assertFalse(result.openCode.verified)
     assertEquals(SshDiscoveryState.PRESENT, result.dshLegacy.state)
     assertEquals("/home/dev/.dsh-app-remote", result.dshLegacy.descriptor?.markerPath)
     assertFalse(result.toString().contains("discovery-secret"))
@@ -136,6 +140,31 @@ class SshHarnessProbeTest {
     } finally { root.deleteRecursively() }
   }
 
+  @Test fun realProbeSendsNoAuthorizationAndKeepsAuthenticationUnknown() {
+    assumeTrue(File("/usr/bin/python3").canExecute() && File("/bin/sh").canExecute())
+    MockWebServer().use { server ->
+      server.start(InetAddress.getByName("127.0.0.1"), 0)
+      server.enqueue(MockResponse().setBody("""{"pid":12,"version":"2.2.6"}"""))
+      server.enqueue(MockResponse().setResponseCode(401))
+      val root = Files.createTempDirectory("lagoon-anonymous-discovery").toFile()
+      try {
+        File(root, "opencode/service.json").apply {
+          parentFile.mkdirs()
+          writeText(registration.replace(":5000/", ":${server.port}/"))
+        }
+        val probe = SshHarnessProbe(LocalReadTransport(root, root))
+        repeat(2) {
+          val result = probe.discover().openCodeStatus()
+          assertEquals(DiscoveryValue.YES, result.listening)
+          assertEquals(DiscoveryValue.UNKNOWN, result.authenticated)
+          val request = server.takeRequest(5, TimeUnit.SECONDS)!!
+          assertEquals("/api/info", request.path)
+          assertNull(request.getHeader("Authorization"))
+        }
+      } finally { root.deleteRecursively() }
+    }
+  }
+
   @Test fun deadServiceStaleRegistrationAndLoosePermissionsAreDistinct() {
     val dead = SshHarnessProbe.parseOutput(envelope(registration, info = JSONObject().put("ok", false)), 100)
     assertEquals(SshDiscoveryState.PRESENT, dead.openCode.state)
@@ -150,11 +179,11 @@ class SshHarnessProbeTest {
     assertEquals(DiscoveryValue.NO, stale.openCodeStatus().compatible)
 
     val refused = SshHarnessProbe.parseOutput(envelope(registration, info = healthyInfo()), 100)
-    assertEquals(DiscoveryValue.YES, refused.openCodeStatus().available)
+    assertEquals(DiscoveryValue.UNKNOWN, refused.openCodeStatus().available)
 
     val loose = SshHarnessProbe.parseOutput(envelope(registration, info = healthyInfo(), loose = true), 100)
     assertEquals(SshDiscoveryReason.LOOSE_PERMISSIONS, loose.reasonCode())
-    assertEquals(DiscoveryValue.YES, loose.openCodeStatus().available)
+    assertEquals(DiscoveryValue.UNKNOWN, loose.openCodeStatus().available)
 
     val untrusted = SshHarnessProbe.parseOutput(envelope(registration, info = healthyInfo(), untrusted = true), 100)
     assertEquals(SshDiscoveryState.UNKNOWN, untrusted.openCode.state)

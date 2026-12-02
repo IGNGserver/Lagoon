@@ -22,7 +22,6 @@ import kotlinx.coroutines.launch
 /** Keeps the global monitor alive; navigation never changes the foreground notification's owner. */
 class TaskMonitorService : Service() {
   companion object {
-    fun start(context: Context, serverId: String, sessionId: String) = startAll(context)
     fun startAll(context: Context) {
       androidx.core.content.ContextCompat.startForegroundService(context, Intent(context, TaskMonitorService::class.java))
     }
@@ -100,6 +99,7 @@ class TaskMonitorService : Service() {
       else startForeground(id, notification)
     }.onFailure { error ->
       Diagnostics.warn("Monitor", "前台服务通知启动受限，降级停止后台监控", error)
+      LagoonController.get(this).monitoringStartFailed()
       stopSelf()
     }.isSuccess
 

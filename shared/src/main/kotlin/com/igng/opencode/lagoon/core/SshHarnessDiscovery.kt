@@ -25,6 +25,7 @@ object SshDiscoveryReason {
   const val LOOSE_PERMISSIONS = "loose_permissions"
   const val SERVICE_UNREACHABLE = "service_unreachable"
   const val AUTHENTICATION_FAILED = "authentication_failed"
+  const val AUTHENTICATION_UNVERIFIED = "authentication_unverified"
   const val REGISTRATION_STALE = "registration_stale"
   const val VERSION_MISMATCH = "version_mismatch"
   const val PROTOCOL_MISMATCH = "protocol_mismatch"
@@ -106,7 +107,7 @@ class OpenCodeSshRegistration private constructor(
         httpStatus == null -> SshDiscoveryReason.SERVICE_UNREACHABLE
         auth == DiscoveryValue.NO -> SshDiscoveryReason.AUTHENTICATION_FAILED
         !validInfo -> SshDiscoveryReason.REGISTRATION_STALE
-        auth != DiscoveryValue.YES -> "authentication_unverified"
+        auth != DiscoveryValue.YES -> SshDiscoveryReason.AUTHENTICATION_UNVERIFIED
         else -> null
       }
     )
@@ -147,9 +148,8 @@ data class DshLegacySshDescriptor(val markerPath: String) {
 }
 
 /**
- * One read-only OpenCode observation. [listening]/[authenticated] come from a bounded loopback
- * `/api/info` executed by the same probe, so "the file exists" and "the service answers" are
- * separate facts. [infoPid]/[infoVersion] are what the running process reported, not the file.
+ * The registration, anonymous listener probe and protected authentication are independent evidence.
+ * [infoPid] and [infoVersion] are reported by the listener.
  */
 data class SshOpenCodeObservation(
   val state: SshDiscoveryState,
@@ -167,7 +167,8 @@ data class SshOpenCodeObservation(
   val binaryPath: String? = null,
   val binaryVersion: String? = null,
   /** Group-writable registration: usable, but any account in that group can rewrite it. */
-  val permissionsLoose: Boolean = false
+  val permissionsLoose: Boolean = false,
+  val binaryInstalled: Boolean? = null
 ) {
   /** The running service answered and matched this registration's pid and version. */
   val verified: Boolean
@@ -202,7 +203,8 @@ data class SshHarnessDiscoveryResult(
     val compatible = when {
       openCode.protocolMismatch || openCode.registrationStale ||
         (major != null && major < OPENCODE_MIN_MAJOR_VERSION) -> DiscoveryValue.NO
-      openCode.verified -> DiscoveryValue.YES
+      openCode.verified || (openCode.registration != null && openCode.infoPid != null &&
+        openCode.infoVersion != null) -> DiscoveryValue.YES
       else -> DiscoveryValue.UNKNOWN
     }
     val available = when {
@@ -220,7 +222,11 @@ data class SshHarnessDiscoveryResult(
       },
       listening = listening, authenticated = auth, compatible = compatible, available = available,
       completeness = completeness, reason = reasonCode()
-    )
+    ).copy(installed = when (openCode.binaryInstalled) {
+      true -> DiscoveryValue.YES
+      false -> if (openCode.registration != null) DiscoveryValue.UNKNOWN else DiscoveryValue.NO
+      null -> DiscoveryValue.UNKNOWN
+    })
   }
 
   /** Highest-priority explanation, in the order a user can act on it. */
@@ -235,10 +241,12 @@ data class SshHarnessDiscoveryResult(
     openCode.registrationStale -> SshDiscoveryReason.REGISTRATION_STALE
     openCode.listening == false -> SshDiscoveryReason.SERVICE_UNREACHABLE
     openCode.authenticated == false -> SshDiscoveryReason.AUTHENTICATION_FAILED
-    openCode.verified && openCode.permissionsLoose -> SshDiscoveryReason.LOOSE_PERMISSIONS
+    openCode.listening == true && openCode.permissionsLoose -> SshDiscoveryReason.LOOSE_PERMISSIONS
     openCode.verified && openCodeMajorVersion(openCode.infoVersion ?: openCode.registration?.version) == null ->
       SshDiscoveryReason.VERSION_UNKNOWN
-    else -> openCode.issue.takeUnless { it == SshDiscoveryIssue.NONE }?.name?.lowercase()
+    openCode.issue != SshDiscoveryIssue.NONE -> openCode.issue.name.lowercase()
+    openCode.listening == true && openCode.authenticated == null -> SshDiscoveryReason.AUTHENTICATION_UNVERIFIED
+    else -> null
   }
 }
 

@@ -1,5 +1,6 @@
 package com.igng.opencode.lagoon.core.ssh
 
+import com.igng.opencode.lagoon.core.ApiException
 import com.igng.opencode.lagoon.core.CodexTransport
 import com.igng.opencode.lagoon.core.SshHostConfig
 import com.igng.opencode.lagoon.core.SshLinkStatus
@@ -29,6 +30,7 @@ internal class SshCodexTransport(
   private val backlog = ArrayDeque<JSONObject>()
   private var terminalError: IOException? = null
   @Volatile private var initializedServerVersion: String? = null
+  private var unsubscribeSupported = true
 
   private val rpc = SshStdioRpcTransport(
     config = config,
@@ -109,8 +111,22 @@ internal class SshCodexTransport(
     ensureReady()
   }
 
+  override suspend fun releaseThread(threadId: String, loaded: Boolean) {
+    if (loaded) unsubscribe(threadId)
+  }
+
   override suspend fun unsubscribe(threadId: String) {
     require(threadId.isNotBlank())
+    if (!unsubscribeSupported) return
+    val result = try {
+      call("thread/unsubscribe", JSONObject().put("threadId", threadId))
+    } catch (error: ApiException) {
+      if (error.status != -32601) throw error
+      unsubscribeSupported = false
+      return
+    }
+    if (result.optString("status") !in setOf("unsubscribed", "notSubscribed", "notLoaded"))
+      throw IOException("Codex did not confirm thread unsubscribe")
   }
 
   private suspend fun ensureReady() {

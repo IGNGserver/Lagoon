@@ -32,7 +32,7 @@ internal fun AgyProjectRegistrationRow(state: LagoonState, controller: LagoonCon
       Text("填写开发机上的绝对目录。Lagoon 会验证目录存在，并将它保存到本机。", style = MiuixTheme.textStyles.footnote2)
       TextField(value = path, onValueChange = { path = it }, label = "开发机绝对目录", modifier = Modifier.fillMaxWidth())
       DialogActions("取消", { visible = false }, "添加", enabled = path.isNotBlank()) {
-        controller.addProject(path.trim())
+        controller.addProject(path)
         visible = false
       }
     }

@@ -43,6 +43,7 @@ data class ServerOverviewSnapshot(
   val projects: List<Project> = emptyList(),
   /** Server project/workspace titles for row labels; never used for filtering or a create target. */
   val workspaceCatalog: List<Project> = emptyList(),
+  val workspaceCatalogNotice: String? = null,
   val sessions: List<Session> = emptyList(),
   val parents: Map<String, String> = emptyMap(),
   val tasks: Map<String, TaskState> = emptyMap(),
@@ -600,36 +601,44 @@ internal class AllServersOverview(
     light: Boolean, onDeepComplete: (Boolean) -> Unit = {}, unchanged: () -> Boolean): ServerOverviewSnapshot {
     val id = profile.id
     LoadMetrics.record(if (light) "overview-control" else "overview-deep")
-    val version = client.health()
+    val acp = profile.protocol.isAcp
+    val beforeCatalog = if (acp) null else client.health()
     val projects = store.localProjects(id).map { it.copy(serverId = id) }
     // Row labels only. The selected server's catalog is owned by the controller (this read is
     // discarded for it), so do not spend a request here; a failure keeps the last published titles.
-    val workspaceResult = if (light || selectedServer() == id) null else attempt { client.projectsForDisplay() }
-    val workspaceCatalog = workspaceResult?.getOrElse { previous.workspaceCatalog }
-      ?.map { it.copy(serverId = id) } ?: previous.workspaceCatalog
     val page = client.rootSessionsPage()
-    val activeResult = attempt { client.activeSessions() }
-    val active = activeResult.getOrNull()
+    val version = beforeCatalog ?: client.healthAfterCatalog(Result.success(page))
+    val workspaceResult = if (light || selectedServer() == id) null else attempt { client.displayProjectCatalog(page) }
+    val workspaceRead = workspaceResult?.getOrNull()
+    val workspaceCatalog = workspaceRead?.projects?.map { it.copy(serverId = id) } ?: previous.workspaceCatalog
+    val oldTasks = previous.tasks + store.taskStates(id).filter { (sessionId, stored) ->
+      previous.tasks[sessionId]?.let { old -> stored.since > old.since || (stored.finishedAt ?: 0) > (old.finishedAt ?: 0) } ?: true
+    }
+    val activeResult = attempt { client.readActivity(oldTasks) }
+    val activity = activeResult.getOrNull()
+    val active = activity?.active
+    val completeActivity = activity?.scope == ActivityScope.COMPLETE
 
     val listed = page.items.map { it.copy(serverId = id) }
+    if (profile.protocol == HarnessProtocol.CODEX && activity != null) {
+      val monitored = (previous.sessions + listed).distinctBy { it.id }.filter { it.id in activity.active }
+      client.monitorCodexSessions(monitored) { null }
+    }
     val listedIds = listed.map { it.id }.toSet()
     val identityMap = (previous.sessions + listed).associateBy { it.id }.toMutableMap()
     /** Ids fetched as ancestors/owners this round: those rows must survive the ghost-session prune. */
     val fetchedIds = mutableSetOf<String>()
     val deletedSessions = mutableSetOf<String>()
     fun fetched(session: Session) { identityMap[session.id] = session; fetchedIds += session.id }
-    val missing = (active.orEmpty().filterNot(identityMap::containsKey) + previous.tasks.filterValues { it.active }.keys.filter { old -> listed.none { it.id == old } }).distinct()
+    val missing = (active.orEmpty().filterNot(identityMap::containsKey) + oldTasks.filterValues { it.active }.keys.filter { old -> listed.none { it.id == old } }).distinct()
     if (missing.isNotEmpty()) {
       missing.chunked(4).forEach { batch -> coroutineScope {
         batch.map { sessionId -> async { sessionId to attempt { client.session(sessionId) } } }.forEach { deferred ->
           val (sessionId, result) = deferred.await()
           result.getOrNull()?.copy(serverId = id)?.let(::fetched)
-          if (active != null && (result.exceptionOrNull() as? ApiException)?.status == 404 && sessionId !in active) deletedSessions += sessionId
+          if (completeActivity && (result.exceptionOrNull() as? ApiException)?.status == 404 && sessionId !in active.orEmpty()) deletedSessions += sessionId
         }
       } }
-    }
-    val oldTasks = previous.tasks + store.taskStates(id).filter { (sessionId, stored) ->
-      previous.tasks[sessionId]?.let { old -> stored.since > old.since || (stored.finishedAt ?: 0) > (old.finishedAt ?: 0) } ?: true
     }
     val knownParents = store.taskParents(id) + identityMap.values.mapNotNull { it.parentId?.let { parent -> it.id to parent } }
     val candidateRoots = (oldTasks.filterValues { it.active }.keys + active.orEmpty()).map { BackgroundWork.rootOf(it, knownParents) }.toSet()
@@ -661,8 +670,10 @@ internal class AllServersOverview(
       batch.map { directory -> async { directory to attempt { client.pendingPermissions(directory) } } }.awaitAll()
     } }
     sweepPermissionResults.forEach { (directory, result) -> if (result.isSuccess) directoryHealth.succeeded(directory) else directoryHealth.failed(directory) }
-    val recoveryDirectories = if (client.recoverableQuestions) identityMap.values.map { it.directory } else emptyList()
-    val formDirectories = (readableSessions.map { it.directory } + previous.questions.map { it.directory } + recoveryDirectories +
+    val formRecoveryIds = (activeIds + previous.questions.map { it.sessionId } +
+      oldTasks.values.filter { it.phase == TaskPhase.WAITING_QUESTION }.map { it.sessionId }).toSet()
+    val recoveredForms = if (client.recoverableQuestions) attempt { client.recoverQuestions(formRecoveryIds) } else null
+    val formDirectories = if (client.recoverableQuestions) emptyList() else (readableSessions.map { it.directory } + previous.questions.map { it.directory } +
       previous.tasks.values.filter { it.phase == TaskPhase.WAITING_QUESTION }.mapNotNull { identityMap[it.sessionId]?.directory })
       .filter(String::isNotBlank).distinctBy(::normalizedDirectory).filterNot { directoryHealth.isDown(it) }
     val formResults = formDirectories.chunked(4).flatMap { batch -> coroutineScope {
@@ -676,7 +687,9 @@ internal class AllServersOverview(
       previous.permissions.filter { it.sessionId !in successfulPermissionSessions && normalizedDirectory(it.directory) !in successfulSweepDirs }).distinctBy { it.id }
       .filterNot { it.sessionId in deletedSessions }
     val successfulFormDirs = formResults.filter { it.second.isSuccess }.map { normalizedDirectory(it.first) }.toSet()
-    val questions = (formResults.flatMap { it.second.getOrDefault(emptyList()) } + previous.questions.filter { normalizedDirectory(it.directory) !in successfulFormDirs }).distinctBy { it.id }
+    val verifiedFormIds = recoveredForms?.getOrNull()?.verifiedSessionIds.orEmpty()
+    val questions = (formResults.flatMap { it.second.getOrDefault(emptyList()) } + recoveredForms?.getOrNull()?.questions.orEmpty() +
+      previous.questions.filter { it.sessionId !in verifiedFormIds && normalizedDirectory(it.directory) !in successfulFormDirs }).distinctBy { it.id }
       .filterNot { it.sessionId in deletedSessions }
 
     // Requests can be parked on sessions absent from session.active. Resolve their identities too,
@@ -726,24 +739,32 @@ internal class AllServersOverview(
     sessions = visibleSessions()
     val parentMap = (store.taskParents(id) + sessions.mapNotNull { session -> session.parentId?.let { session.id to it } }) - deletedSessions
     val inboxRead = PendingInputs.read(client, sessions, oldTasks, active)
-    val states = TaskReconciliation.reconcile(oldTasks, sessions, active, parentMap, deletedSessions, inboxRead).toMutableMap()
+    val states = TaskReconciliation.reconcile(oldTasks, sessions, active, parentMap, deletedSessions, inboxRead,
+      scope = activity?.scope ?: ActivityScope.UNAVAILABLE, turns = activity?.turns.orEmpty(),
+      settled = activity?.settled.orEmpty()).toMutableMap()
 
     permissions.forEach { request ->
       val old = oldTasks[request.sessionId]
       states[request.sessionId] = TaskState(request.sessionId, TaskPhase.WAITING_PERMISSION, "等待权限确认", old?.since ?: now(),
-        activeAt = old?.activeAt ?: -1L, pendingInput = states[request.sessionId]?.pendingInput == true)
+        activeAt = old?.activeAt ?: -1L, pendingInput = states[request.sessionId]?.pendingInput == true,
+        turnId = states[request.sessionId]?.turnId ?: old?.turnId)
     }
     questions.forEach { request ->
       val old = oldTasks[request.sessionId]
       states[request.sessionId] = TaskState(request.sessionId, TaskPhase.WAITING_QUESTION, "等待你的回答", old?.since ?: now(),
-        activeAt = old?.activeAt ?: -1L, pendingInput = states[request.sessionId]?.pendingInput == true)
+        activeAt = old?.activeAt ?: -1L, pendingInput = states[request.sessionId]?.pendingInput == true,
+        turnId = states[request.sessionId]?.turnId ?: old?.turnId)
     }
     val folded = states
     val wasActive = SessionActivityRules.rootStates(oldTasks.filterValues { it.active && it.sessionId !in deletedSessions }, parentMap)
     val stillActive = SessionActivityRules.rootStates(folded.filterValues { it.active }, parentMap)
-    val newlyFinished = if (active == null) emptyList() else sessions.filter {
+    val newlyFinished = if (activity == null) emptyList() else sessions.filter {
       it.parentId == null && it.id in wasActive && it.id !in stillActive
-    }.map { it to wasActive.getValue(it.id).since }
+    }.map { session ->
+      val prior = wasActive.getValue(session.id)
+      val settled = activity.settled[session.id]?.takeIf { it.id == prior.turnId }
+      (settled?.let { session.copy(outcome = it.outcome) } ?: session) to prior.since
+    }
     // A newer event invalidated this read. The writable server's conversation reducer still owns
     // the open transcript; this snapshot is only the device-list connection state.
     if (!unchanged()) return previous
@@ -771,6 +792,7 @@ internal class AllServersOverview(
       degraded = degraded,
       projects = projects,
       workspaceCatalog = workspaceCatalog,
+      workspaceCatalogNotice = if (workspaceRead != null) workspaceRead.notice else previous.workspaceCatalogNotice,
       sessions = sessions,
       parents = parentMap,
       tasks = folded,
@@ -782,8 +804,8 @@ internal class AllServersOverview(
       shells = shells
     ),
       successfulPermissionSessions + identityMap.values.filter { normalizedDirectory(it.directory) in successfulSweepDirs }.map { it.id },
-      active?.toSet(),
-      identityMap.values.filter { normalizedDirectory(it.directory) in successfulFormDirs }.map { it.id }.toSet()
+      active?.takeIf { completeActivity },
+      verifiedFormIds + identityMap.values.filter { normalizedDirectory(it.directory) in successfulFormDirs }.map { it.id }
     )
   }
 

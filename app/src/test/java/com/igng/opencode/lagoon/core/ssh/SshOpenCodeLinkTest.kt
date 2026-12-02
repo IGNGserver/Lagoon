@@ -200,6 +200,41 @@ class SshOpenCodeLinkTest {
     }
   }
 
+  @Test fun publicInfoDoesNotCompleteLinkWhenProtectedProjectsDenyAuthentication() = runBlocking {
+    MockWebServer().use { server ->
+      server.dispatcher = object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse =
+          if (request.path == "/api/info") json("""{"pid":$PID,"version":"$VERSION"}""")
+          else MockResponse().setResponseCode(401)
+      }
+      server.start(InetAddress.getByName(LOOPBACK), 0)
+      LinkFixture(server).use { fixture ->
+        val failure = runCatching { fixture.link.awaitHarness(TIMEOUT_MILLIS) }.exceptionOrNull() as SshFailure
+        assertEquals(SshFailureKind.LOGIN, failure.kind)
+        assertEquals(SshLinkPhase.FAILED, fixture.link.status.value.phase)
+        assertEquals(0L, fixture.link.generationId)
+        assertRequest(server, "GET", "/api/info")
+        assertRequest(server, "GET", "/api/project")
+        assertEquals(2, server.requestCount)
+      }
+    }
+  }
+
+  @Test fun deniedListenerProofPreventsAllCredentialBearingRequests() = runBlocking {
+    MockWebServer().use { server ->
+      server.dispatcher = openCodeDispatcher()
+      server.start(InetAddress.getByName(LOOPBACK), 0)
+      LinkFixture(server, allowProof = false).use { fixture ->
+        val failure = runCatching { fixture.link.awaitHarness(TIMEOUT_MILLIS) }.exceptionOrNull() as SshFailure
+        assertEquals(SshFailureKind.OTHER, failure.kind)
+        assertEquals(SshLinkPhase.FAILED, fixture.link.status.value.phase)
+        assertEquals(0L, fixture.link.generationId)
+        assertTrue(fixture.transport.tunnels.isEmpty())
+        assertEquals(0, server.requestCount)
+      }
+    }
+  }
+
   @Test fun waitingForANewerRuntimeGenerationTimesOutWithoutRecursiveReentry() = runBlocking {
     MockWebServer().use { server ->
       server.dispatcher = openCodeDispatcher()
@@ -256,7 +291,7 @@ class SshOpenCodeLinkTest {
         assertTrue("A dead service must surface a typed failure quickly: $failure", failure is SshFailure)
         assertEquals(SshFailureKind.UNRESPONSIVE, (failure as SshFailure).kind)
         assertTrue("Expected a fast failure, took ${elapsed}ms", elapsed < 8_000)
-        assertTrue(failure.message.contains("opencode service"))
+        assertTrue(failure.message.contains("OpenCode 服务没有在运行"))
         // Nothing was tunnelled and no credential-bearing request reached a service that is down.
         assertEquals(0, server.requestCount)
         assertTrue(fixture.transport.tunnels.isEmpty())
@@ -284,11 +319,11 @@ class SshOpenCodeLinkTest {
     return request
   }
 
-  private class LinkFixture(server: MockWebServer, private val serviceAlive: Boolean = true) : Closeable {
+  private class LinkFixture(server: MockWebServer, serviceAlive: Boolean = true, allowProof: Boolean = true) : Closeable {
     private val job = SupervisorJob()
     private val scope = CoroutineScope(job + Dispatchers.IO)
     val steps = CopyOnWriteArrayList<SshLinkStep>()
-    val transport = LoopbackTransport(server.port, serviceAlive)
+    val transport = LoopbackTransport(server.port, serviceAlive, allowProof)
     val factory = PinnedFactory(transport)
     private val config = SshHostConfig("ssh-host", "SSH fixture", "ssh.example.test", user = "ssh-user",
       // OpenCode must ignore the saved host's DSH launch command even when one is present.
@@ -345,7 +380,8 @@ class SshOpenCodeLinkTest {
   /** Emulates direct-tcpip by relaying the real forwarder's streams to MockWebServer sockets. */
   private class LoopbackTransport(
     private val serverPort: Int,
-    private val serviceAlive: Boolean = true
+    private val serviceAlive: Boolean,
+    private val allowProof: Boolean
   ) : SshTransport {
     private val closed = AtomicBoolean()
     private val workers = Executors.newCachedThreadPool { task ->
@@ -399,7 +435,7 @@ class SshOpenCodeLinkTest {
       check(!isClosed)
       check(script.contains("command -v python3") && script.contains("python3 -u -c "))
       val socket = Socket(LOOPBACK, serverPort)
-      FakeVerifiedChannel(socket, serverPort).also { verifiedChannels += it }
+      FakeVerifiedChannel(socket, serverPort, allowProof).also { verifiedChannels += it }
     }
 
     override fun probeTunnel(host: String, port: Int, timeoutMillis: Long): Boolean =
@@ -423,10 +459,12 @@ class SshOpenCodeLinkTest {
     }
   }
 
-  private class FakeVerifiedChannel(private val socket: Socket, val port: Int) : SshExecChannel {
+  private class FakeVerifiedChannel(private val socket: Socket, val port: Int, allowProof: Boolean) : SshExecChannel {
     override val stdin: OutputStream = socket.getOutputStream()
     override val stdout: InputStream = SequenceInputStream(
-      ByteArrayInputStream("LAGOON_SOCKET_READY_V1\n".toByteArray(Charsets.US_ASCII)), socket.getInputStream())
+      ByteArrayInputStream(
+        (if (allowProof) "LAGOON_SOCKET_READY_V1\n" else "LAGOON_SOCKET_UNVERIFIED_V1\n").toByteArray(Charsets.US_ASCII)
+      ), socket.getInputStream())
     override val stderr: InputStream = ByteArrayInputStream(ByteArray(0))
     override val isOpen: Boolean get() = !socket.isClosed
     override fun close() { socket.close() }

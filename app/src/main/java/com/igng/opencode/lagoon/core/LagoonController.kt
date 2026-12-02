@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.Stable
 import com.igng.opencode.lagoon.core.ssh.AndroidKeystoreSshSigner
 import com.igng.opencode.lagoon.core.ssh.JschSshTransportFactory
+import com.igng.opencode.lagoon.core.ssh.OpenCodeServiceIntent
 import com.igng.opencode.lagoon.core.ssh.SshHostManager
 import com.igng.opencode.lagoon.core.ssh.SshKeyCodec
 import com.igng.opencode.lagoon.core.ssh.SshKeyboardInteractiveBroker
@@ -149,6 +150,7 @@ class LagoonController private constructor(private val appContext: Context) {
   private val deviceGroupStore = DeviceGroupStore(appContext)
   private val deviceDiscoveryStore = DeviceDiscoveryStore(appContext)
   private val deviceDiscoveryInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+  private val openCodeServiceInFlight = mutableSetOf<String>()
 
   private fun appVersion(): String = runCatching {
     appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
@@ -408,7 +410,7 @@ class LagoonController private constructor(private val appContext: Context) {
   /** 自动刷新频率；界面切换后立即生效（对账循环每次迭代都会读取）。 */
   @Volatile private var refreshMode: RefreshMode = RefreshMode.STANDARD
   /** Root sessions already handed to [TaskMonitorService] during this run. */
-  private val monitorRequested = mutableSetOf<String>()
+  private val monitorStart = MonitorStartRequest()
   /** 待处理事项通知的去抖任务：进入等待态后短暂延迟再发，期间被处理就不打扰。 */
   private val attentionJobs = mutableMapOf<String, Job>()
   /** The long-running independent “服务端已读” sweep; prevents a second tap from racing it. */
@@ -656,16 +658,23 @@ class LagoonController private constructor(private val appContext: Context) {
       check(saved.sameRoute(profile)) { "连接信息已修改，请先保存后再测试" }
       store.runtimeProfile(saved)
       val existing = allOverview.client(profile.id)
-      val version = existing.health()
-      existing.projects()
-      return version
+      return verifyHarness(existing, profile.protocol)
     }
     val client = sshHostManager.client(profile)
     return try {
-      val version = client.health()
-      client.projects()
-      version
+      verifyHarness(client, profile.protocol)
     } finally { client.close() }
+  }
+  private suspend fun verifyHarness(client: HarnessClient, protocol: HarnessProtocol): String {
+    if (protocol.isAcp) {
+      val firstPage = client.rootSessionsPage()
+      val version = client.healthAfterCatalog(Result.success(firstPage))
+      client.projectsForDisplay(firstPage)
+      return version
+    }
+    val version = client.health()
+    client.projects()
+    return version
   }
   fun notifyOverviewAction(serverId: String) = allOverview.refresh(serverId)
 
@@ -1801,10 +1810,11 @@ class LagoonController private constructor(private val appContext: Context) {
         allServers = true,
         permissionPolicy = latest.permissionPolicy,
         pendingAttachments = latest.pendingAttachments,
+        queueEditDrafts = latest.queueEditDrafts,
         allServerSnapshots = snapshots,
         message = message,
         messageTone = FeedbackTone.INFO
-      ).withForkUncertaintyFrom(latest).homeProjection()
+      ).withMutationRecoveryFrom(latest).homeProjection()
     }
   }
 
@@ -1826,14 +1836,6 @@ class LagoonController private constructor(private val appContext: Context) {
     val saved = deviceCoordinator.findDevice(deviceId)
     check(saved?.hostKeyType == key.type && saved.hostKeyFingerprint == key.fingerprint) { "主机指纹未能保存，请重试" }
     invalidateAndRestartDevice(deviceId)
-  }
-
-  /** 从首页/聊天页内联故障条一键信任出示的主机指纹并立即重连。 */
-  fun trustPresentedHostKeyAndRetry(deviceId: String, key: PresentedSshHostKey) {
-    val device = deviceCoordinator.findDevice(deviceId) ?: return
-    deviceCoordinator.pinHostKey(device.id, key)
-    invalidateAndRestartDevice(device.id)
-    showNotice("已信任主机指纹，正在重新连接", FeedbackTone.SUCCESS)
   }
 
   /** 重置已固定的主机指纹（重装系统或更换主机密钥后使用）。 */
@@ -1875,38 +1877,71 @@ class LagoonController private constructor(private val appContext: Context) {
     }
   }
 
-  /** 在设备上显式启动/重启 OpenCode 后台服务，并刷新发现与 OpenCode 连接。 */
-  fun startOpenCodeServiceOnDevice(deviceId: String) {
+  internal fun manageOpenCodeService(deviceId: String, registrationPath: String?, harnessId: String?,
+                                     intent: OpenCodeServiceIntent) {
     val device = deviceCoordinator.findDevice(deviceId) ?: return
     if (!device.enabled) {
       showNotice("此设备已停用，请先启用设备", FeedbackTone.WARNING)
       return
     }
+    val selected = harnessId?.let { id ->
+      device.harnesses.firstOrNull {
+        it.id == id && it.protocol == HarnessProtocol.OPENCODE_NATIVE && it.locator == registrationPath && it.enabled
+      } ?: return
+    }
+    if (registrationPath != null) {
+      showNotice("请在设备上管理此 OpenCode 实例，然后刷新连接", FeedbackTone.WARNING)
+      return
+    }
+    if (!openCodeServiceInFlight.add(deviceId)) {
+      showNotice("此设备的 OpenCode 服务命令正在执行")
+      return
+    }
+    val config = device.toHostConfig()
+    val secrets = deviceCoordinator.secrets(deviceId)
     scope.launch {
-      showNotice("正在启动 OpenCode 服务…")
+      showNotice("正在为 OpenCode 执行「${intent.label}」…")
       try {
-        val result = sshHostManager.startOpenCodeService(device.toHostConfig(), deviceCoordinator.secrets(deviceId))
+        val result = sshHostManager.manageOpenCodeService(config, secrets, registrationPath, intent)
+        val latest = deviceCoordinator.findDevice(deviceId)
+        if (latest?.enabled != true || latest.toHostConfig() != config || deviceCoordinator.secrets(deviceId) != secrets ||
+          selected != null && latest.harnesses.none {
+            it.id == selected.id && it.enabled && it.protocol == selected.protocol && it.locator == selected.locator
+          }) {
+          showNotice("设备或 OpenCode 配置已变化，请刷新检测", FeedbackTone.WARNING)
+          return@launch
+        }
         showNotice(result.summary(), if (result.ok) FeedbackTone.SUCCESS else FeedbackTone.WARNING)
         if (!result.ok) return@launch
-        val openCodeHarnesses = deviceCoordinator.findDevice(deviceId)?.harnesses
-          ?.filter { it.protocol == HarnessProtocol.OPENCODE_NATIVE }.orEmpty()
-        openCodeHarnesses.forEach { h ->
-          sshHostManager.retryHarness(h.id)
-          allOverview.invalidate(h.id)
-          allOverview.refresh(h.id)
+        selected?.let { refreshOpenCodeService(it.id) }
+        try {
+          refreshDeviceDiscovery(deviceId)
+        } catch (cancel: CancellationException) {
+          throw cancel
+        } catch (error: Exception) {
+          Diagnostics.warn("DeviceDiscovery", "服务就绪，发现结果刷新失败", error)
         }
-        runCatching { refreshDeviceDiscovery(deviceId) }
       } catch (cancel: CancellationException) {
         throw cancel
       } catch (error: Exception) {
-        showNotice(userFacingError(error, "启动 OpenCode 服务失败"), FeedbackTone.WARNING)
+        showNotice(userFacingError(error, "OpenCode ${intent.label}失败"), FeedbackTone.WARNING)
+      } finally {
+        openCodeServiceInFlight.remove(deviceId)
       }
     }
   }
 
-  fun restartOpenCodeService(harnessId: String) {
-    val (device, _) = deviceCoordinator.findHarness(harnessId) ?: return
-    startOpenCodeServiceOnDevice(device.id)
+  internal fun startOpenCodeService(harnessId: String) {
+    val (device, harness) = deviceCoordinator.findHarness(harnessId) ?: return
+    manageOpenCodeService(device.id, harness.locator, harnessId, OpenCodeServiceIntent.START)
+  }
+
+  internal fun refreshOpenCodeService(harnessId: String) {
+    val (device, harness) = deviceCoordinator.findHarness(harnessId) ?: return
+    if (!device.enabled || !harness.enabled || harness.protocol != HarnessProtocol.OPENCODE_NATIVE) return
+    sshHostManager.forceReconnectHarness(harnessId, "正在刷新此 OpenCode 服务")
+    allOverview.refresh(harnessId)
+    if (state.value.serverId == harnessId) retryNow()
   }
 
   /** 测试 SSH 连接（支持设备表单测试，不落盘）。 */
@@ -1937,16 +1972,8 @@ class LagoonController private constructor(private val appContext: Context) {
   ): String {
     val clean = cleanSshConfig(config)
     validateSshSecrets(clean, secrets)
-    val found = sshHostManager.discoverDevice(clean, secrets)
-    val detected = buildList {
-      if (found.dsh.installed == true) add("DSH")
-      if (found.files.openCode.state == SshDiscoveryState.PRESENT) add("OpenCode")
-      if (found.codex.installed == true) add("Codex")
-      if (found.agy.installed == true) add("Antigravity")
-      if (found.openCodeAcp?.supported == true) add("OpenCode ACP")
-    }
-    return if (detected.isEmpty()) "SSH 连接成功 · ${clean.address}"
-    else "SSH 连接成功 · 检测到 ${detected.joinToString(" / ")}"
+    sshHostManager.testDeviceHandshake(clean, secrets)
+    return "SSH 连接成功 · ${clean.address}"
   }
 
   suspend fun deploySshPublicKey(config: SshHostConfig, secrets: SshSecrets, publicKeyOpenSsh: String) {
@@ -2106,7 +2133,9 @@ class LagoonController private constructor(private val appContext: Context) {
   }
 
   private fun stopSingleConnection() {
-    api?.questionPresentation(null, false)
+    val previousClient = api
+    val wasCodex = state.value.server?.protocol == HarnessProtocol.CODEX
+    previousClient?.questionPresentation(null, false)
     stream?.cancel()
     refresh?.cancel()
     eventRefresh?.cancel()
@@ -2122,6 +2151,13 @@ class LagoonController private constructor(private val appContext: Context) {
     sessionLoadJobs.clear()
     generation += 1
     api = null
+    if (wasCodex && previousClient != null) scope.launch {
+      attempt {
+        codexSelectionCoordinator.apply({ api !== previousClient && !previousClient.isClosed }) {
+          previousClient.selectCodexSession(null)
+        }
+      }.onFailure { Diagnostics.warn("Codex", "无法释放已离开的会话订阅", it) }
+    }
   }
 
   /**
@@ -2259,6 +2295,7 @@ class LagoonController private constructor(private val appContext: Context) {
       homeServerId = homeServerId,
       allServerSnapshots = allSnapshots.toMap(), permissionPolicy = store.permissionPolicy(),
       workspaceCatalog = allSnapshots[id]?.workspaceCatalog.orEmpty(),
+      workspaceCatalogNotice = allSnapshots[id]?.workspaceCatalogNotice,
       sessions = snapshot?.sessions.orEmpty(), projects = snapshot?.projects ?: store.localProjects(id).map { it.copy(serverId = id) },
       permissions = snapshot?.permissions.orEmpty(), questions = snapshot?.questions.orEmpty(),
       autoApprovalFailures = snapshot?.autoApprovalFailures.orEmpty(), streamConnected = snapshot?.streamConnected == true,
@@ -2282,9 +2319,10 @@ class LagoonController private constructor(private val appContext: Context) {
       references = emptyList(),
       tasks = snapshot?.tasks ?: TaskReconciliation.restored(store.taskStates(id)), knownParents = store.taskParents(id), notices = store.sessionNotices(id), collapsedSections = store.collapsedSections(id), pinned = store.pinnedSessions(id),
       pendingAttachments = previous.pendingAttachments,
+      queueEditDrafts = latest.queueEditDrafts,
       modelOverrides = store.modelOverrides(id), modelVisibilityConfigured = store.modelVisibilityConfigured(id),
       modelVariants = store.modelVariants(id), recentModels = store.recentModels(id), scopeProjectId = store.scope(id)
-    ).withForkUncertaintyFrom(latest) }
+    ).withMutationRecoveryFrom(latest) }
     if (state.value.sessions.isNotEmpty()) trace(token, ConnectMilestone.CACHE_PAINT)
     else paintCachedCatalog(id, token)
     rememberedSession?.let {
@@ -2473,23 +2511,37 @@ class LagoonController private constructor(private val appContext: Context) {
     val readWaitingSeq = waitingEventSeq
     val readWorkRevision = workRevision
     // 本设备认为仍在运行的会话；读取后用于判断哪些需要重新拉取会话信息（取得权威 outcome/time.idle）。
-    val previousActiveIds = state.value.tasks.filterValues { it.active }.keys.toSet()
+    val trackedTasks = state.value.tasks
+    val previousActiveIds = trackedTasks.filterValues { it.active }.keys
     val serverId = state.value.serverId ?: return
+    val protocol = state.value.server?.protocol
     // Probe, contract, catalog, activity and display titles are independent reads: one round trip
     // instead of five. The probe is awaited first so a wrong address or old server reports its own error.
     // A first SSH request also waits for authentication and, for DSH, a bounded remote startup.
     val firstRoundBudget = if (state.value.server?.sshHostId != null) 260_000L else FIRST_ROUND_TIMEOUT_MILLIS
     val firstRound = withTimeoutOrNull(firstRoundBudget) {
       coroutineScope {
-      val versionTask = async { client.health() }
       // A lost capability read or a lost catalog row must not blank a device that is reachable:
       // the cached/background view still has something to show, and the next reconcile retries.
       val capabilitiesTask = async { attempt { client.discoverCapabilities() } }
       val pageTask = async { attempt { client.rootSessionsPage() } }
-      val activeTask = async { attempt { client.activeSessions() } }
+      val versionTask = async {
+        if (protocol?.isAcp == true) client.healthAfterCatalog(pageTask.await()) else client.health()
+      }
+      val activeTask = async {
+        if (protocol == HarnessProtocol.CODEX) pageTask.await()
+        attempt { client.readActivity(trackedTasks) }
+      }
       // Display-only titles; a failure or timeout keeps the last known catalog, it never fails the load.
       val workspaceTask = async {
-        attempt { withTimeoutOrNull(WORKSPACE_CATALOG_TIMEOUT_MILLIS) { client.projectsForDisplay() } }
+        attempt {
+          if (protocol == HarnessProtocol.CODEX || protocol?.isAcp == true) {
+            val page = pageTask.await().getOrThrow()
+            withTimeoutOrNull(WORKSPACE_CATALOG_TIMEOUT_MILLIS) { client.displayProjectCatalog(page) }
+          } else {
+            withTimeoutOrNull(WORKSPACE_CATALOG_TIMEOUT_MILLIS) { DisplayProjectCatalog(client.projectsForDisplay()) }
+          }
+        }
       }
       val version = versionTask.await()
       if (token == generation) advanceStage(token, ConnectStage.READING)
@@ -2505,9 +2557,9 @@ class LagoonController private constructor(private val appContext: Context) {
     val projects = if (controlOnly && state.value.projects.isNotEmpty()) state.value.projects else store.localProjects(serverId).map { it.copy(serverId = serverId) }
     // Row label titles stay separate from [projects]: display only, never a filter or create target.
     // A failed or timed-out read (null) keeps the previous titles; a successful empty list clears them.
-    val workspaceCatalog = firstRound.workspaces.getOrNull()
-      ?.map { it.copy(serverId = serverId) }
-      ?: state.value.workspaceCatalog
+    val workspaceRead = firstRound.workspaces.getOrNull()
+    val workspaceCatalog = workspaceRead?.projects?.map { it.copy(serverId = serverId) } ?: state.value.workspaceCatalog
+    val workspaceCatalogNotice = if (workspaceRead != null) workspaceRead.notice else state.value.workspaceCatalogNotice
     // Official home index: one global, newest-first listing of root sessions (directory filters are
     // exact, so per-project queries would miss worktrees). Reconciliation re-reads its first page too,
     // so a session created elsewhere while an event was missed still appears.
@@ -2524,7 +2576,9 @@ class LagoonController private constructor(private val appContext: Context) {
     val sessions = page.items.map { scoped(serverId, it) }
     // Activity is authoritative from `/api/session/active`; a failed read keeps last-known tasks.
     val activeResult = firstRound.active
-    val active = activeResult.getOrNull()
+    val activity = activeResult.getOrNull()
+    val active = activity?.active
+    val completeActivity = activity?.scope == ActivityScope.COMPLETE
     if (token != generation || requestSequence != catalogSequence) return
     // First tier done: the catalog is authoritative and the conversation can be read and written now,
     // while the slower control-plane reads below (ancestry, children, shells, permissions, forms) run.
@@ -2533,6 +2587,7 @@ class LagoonController private constructor(private val appContext: Context) {
     if (!controlOnly) {
       updateState { current -> withSummary(current.copy(version = version, capabilities = capabilities, connected = true, loading = false,
         error = null, lastContactAt = System.currentTimeMillis(), workspaceCatalog = workspaceCatalog,
+        workspaceCatalogNotice = workspaceCatalogNotice,
         sessions = (sessions + current.sessions).distinctBy { it.id }.sortedWith(sessionActivityOrder))) }
       if (workspaceCatalog.isNotEmpty()) adoptDefaultDraftWorkspace(serverId, workspaceCatalog)
       trace(token, ConnectMilestone.INTERACTIVE)
@@ -2564,7 +2619,7 @@ class LagoonController private constructor(private val appContext: Context) {
       val reads = coroutineScope { batch.map { id -> async { id to attempt { client.session(id).takeIf { it.id == id } } } }.awaitAll() }
       reads.forEach { (id, result) ->
         result.getOrNull()?.let { extraSessions += scoped(serverId, it) }
-        if (active != null && (result.exceptionOrNull() as? ApiException)?.status == 404 && id !in active) deletedSessions += id
+        if (completeActivity && (result.exceptionOrNull() as? ApiException)?.status == 404 && id !in active.orEmpty()) deletedSessions += id
       }
       if (token != generation || requestSequence != catalogSequence) return
     }
@@ -2596,14 +2651,18 @@ class LagoonController private constructor(private val appContext: Context) {
       .distinct().mapNotNull { identities[it] }.take(MAX_REQUEST_SESSIONS)
     val skippedPermissionSessions = waitingCandidates.filter { directoryHealth.isDown(it.directory) }.map { it.id }.toSet()
     val readableCandidates = waitingCandidates.filterNot { it.id in skippedPermissionSessions }
-    val recoveryDirectories = if (client.recoverableQuestions) identities.values.map { it.directory } else emptyList()
-    val formDirectories = (readableCandidates.map { it.directory } + recoveryDirectories).filter(String::isNotBlank).distinctBy(::normalizedDirectory)
+    val storedTasks = store.taskStates(serverId)
+    val formRecoveryIds = (active.orEmpty() + state.value.questions.map { it.sessionId } + listOfNotNull(state.value.sessionId) +
+      (storedTasks + state.value.tasks).values.filter { it.phase == TaskPhase.WAITING_QUESTION }.map { it.sessionId }).toSet()
+    val formDirectories = if (client.recoverableQuestions) emptyList() else readableCandidates.map { it.directory }
+      .filter(String::isNotBlank).distinctBy(::normalizedDirectory)
       .filterNot { directoryHealth.isDown(it) }.take(MAX_FORM_DIRECTORIES)
     val pendingReads = CoroutineScope(currentCoroutineContext()).async {
       coroutineScope {
         val permissionTasks = readableCandidates.map { session -> async { session.id to attempt { client.sessionPermissions(session) } } }
         val formTasks = formDirectories.map { directory -> async { directory to attempt { client.forms(directory) } } }
-        permissionTasks.awaitAll() to formTasks.awaitAll()
+        val recovery = if (client.recoverableQuestions) async { attempt { client.recoverQuestions(formRecoveryIds) } } else null
+        Triple(permissionTasks.awaitAll(), formTasks.awaitAll(), recovery?.await())
       }
     }
 
@@ -2673,7 +2732,7 @@ class LagoonController private constructor(private val appContext: Context) {
     // Pending requests, read like the official client: permissions per session, forms per location.
     // A directory whose recent read failed (typically a deleted worktree answering 500) is skipped
     // until its retry window opens, so one dead directory cannot degrade the whole list forever.
-    val (permissionResults, formResults) = pendingReads.await()
+    val (permissionResults, formResults, recoveredForms) = pendingReads.await()
     permissionResults.forEach { (sessionId, result) ->
       val directory = identities[sessionId]?.directory ?: return@forEach
       if (result.isSuccess) directoryHealth.succeeded(directory) else directoryHealth.failed(directory)
@@ -2692,9 +2751,11 @@ class LagoonController private constructor(private val appContext: Context) {
     val failedPermissionSessions = permissionResults.filter { it.second.isFailure }.map { it.first }.toSet() + skippedPermissionSessions
     val failedFormDirs = formResults.filter { it.second.isFailure }.map { normalizedDirectory(it.first) }.toSet()
     val verifiedFormDirs = formResults.filter { it.second.isSuccess }.map { normalizedDirectory(it.first) }.toSet()
+    val verifiedFormIds = recoveredForms?.getOrNull()?.verifiedSessionIds.orEmpty()
     val permissions = (permissionResults.mapNotNull { it.second.getOrNull() }.flatten() +
       sweptPermissions.mapNotNull { it.second.getOrNull() }.flatten()).distinctBy { it.id }
-    val questions = formResults.mapNotNull { it.second.getOrNull() }.flatten().distinctBy { it.id }
+    val questions = (formResults.mapNotNull { it.second.getOrNull() }.flatten() +
+      recoveredForms?.getOrNull()?.questions.orEmpty()).distinctBy { it.id }
     store.rememberParents(serverId, sessions + extraSessions)
     // Only the read that decides whether a row is running can say the page is out of sync. Shell,
     // permission and form failures keep their own last-known entries; they must not pin
@@ -2703,7 +2764,6 @@ class LagoonController private constructor(private val appContext: Context) {
     if (degraded) Diagnostics.warn("LagoonController", "部分状态读取失败，保留上次可信状态", activeResult.exceptionOrNull())
 
     deletedSessions.forEach { store.forgetTask(serverId, it) }
-    val storedTasks = store.taskStates(serverId)
     // Pre-decrypt missing session previews off the main thread so a cold start with 100+ sessions
     // never blocks the UI thread on AndroidKeyStore Binder IPC inside updateState.
     val candidateSessionIds = (extraSessions.map { it.id } + sessions.map { it.id } + state.value.sessions.map { it.id })
@@ -2733,7 +2793,8 @@ class LagoonController private constructor(private val appContext: Context) {
         }).filterNot { it.id in deletedSessions }.map { scoped(serverId, it) }.distinctBy { it.id }.sortedWith(sessionActivityOrder)
       val parentMap = store.taskParents(serverId) + nextSessions.mapNotNull { s -> s.parentId?.let { s.id to it } }
       val states = TaskReconciliation.reconcile(previousTasks, nextSessions, active, parentMap,
-        deletedSessions, inboxRead).toMutableMap()
+        deletedSessions, inboxRead, scope = activity?.scope ?: ActivityScope.UNAVAILABLE,
+        turns = activity?.turns.orEmpty(), settled = activity?.settled.orEmpty()).toMutableMap()
       // A successful read is authoritative; a failed one keeps the previous requests so a pending
       // approval is never silently dropped.
       val readIds = waitingCandidates.map { it.id }.toSet()
@@ -2742,13 +2803,15 @@ class LagoonController private constructor(private val appContext: Context) {
       val fetchedPermissions = permissions.filterNot { it.sessionId in deletedSessions || it.sessionId in changedWhileReading || it.id in resolvedPermissions }
       val nextPermissions = allOverview?.pending(serverId, (fetchedPermissions + keptPermissions).distinctBy { it.id })
         ?: (fetchedPermissions + keptPermissions).distinctBy { it.id }
-      val keptQuestions = previous.questions.filter { it.sessionId !in deletedSessions && (normalizedDirectory(it.directory) !in verifiedFormDirs || it.sessionId in changedWhileReading) }
+      val keptQuestions = previous.questions.filter { it.sessionId !in deletedSessions &&
+        ((it.sessionId !in verifiedFormIds && normalizedDirectory(it.directory) !in verifiedFormDirs) || it.sessionId in changedWhileReading) }
       val fetchedQuestions = questions.filterNot { it.sessionId in deletedSessions || it.sessionId in changedWhileReading || it.id in resolvedPermissions }
       val nextQuestions = (fetchedQuestions + keptQuestions).distinctBy { it.id }
       fun waitingState(sessionId: String, phase: TaskPhase, detail: String): TaskState {
         val previousTask = previousTasks[sessionId]
         return TaskState(sessionId, phase, detail, previousTask?.since ?: System.currentTimeMillis(),
-          activeAt = previousTask?.activeAt ?: -1L, pendingInput = states[sessionId]?.pendingInput == true)
+          activeAt = previousTask?.activeAt ?: -1L, pendingInput = states[sessionId]?.pendingInput == true,
+          turnId = states[sessionId]?.turnId ?: previousTask?.turnId)
       }
       nextPermissions.forEach { states[it.sessionId] = waitingState(it.sessionId, TaskPhase.WAITING_PERMISSION, "等待权限确认") }
       nextQuestions.forEach { states[it.sessionId] = waitingState(it.sessionId, TaskPhase.WAITING_QUESTION, "等待你的回答") }
@@ -2761,7 +2824,8 @@ class LagoonController private constructor(private val appContext: Context) {
         if ((waitingEventSeqAt[task.sessionId] ?: 0L) > readWaitingSeq) return@mapNotNull null
         val resolved = when (task.phase) {
           TaskPhase.WAITING_PERMISSION -> task.sessionId in readPermissionIds && nextPermissions.none { it.sessionId == task.sessionId }
-          TaskPhase.WAITING_QUESTION -> normalizedDirectory(session.directory) in readFormDirs && nextQuestions.none { it.sessionId == task.sessionId }
+          TaskPhase.WAITING_QUESTION -> (task.sessionId in verifiedFormIds || normalizedDirectory(session.directory) in readFormDirs) &&
+            nextQuestions.none { it.sessionId == task.sessionId }
           else -> false
         }
         task.sessionId.takeIf { resolved }
@@ -2769,7 +2833,7 @@ class LagoonController private constructor(private val appContext: Context) {
       resolvedWaitingIds = resolvedWaiting
       resolvedWaiting.forEach { id ->
         val waiting = states[id]!!
-        if (active != null && id !in active && !waiting.pendingInput && !waiting.uncertain) {
+        if (completeActivity && id !in active.orEmpty() && !waiting.pendingInput && !waiting.uncertain) {
           states.remove(id)
           store.rememberTask(serverId, waiting.copy(phase = TaskPhase.IDLE, detail = ""), parentMap[id])
           persistedTasks.remove("$serverId\u0000$id")
@@ -2780,8 +2844,13 @@ class LagoonController private constructor(private val appContext: Context) {
       // Roots whose family this device saw running and that an authoritative read now shows idle.
       val wasActive = SessionActivityRules.rootStates(previousTasks.filterValues { it.active }, parentMap)
       val isActive = SessionActivityRules.rootStates(states.filterValues { it.active }, parentMap)
-      finishedRuns = if (active == null) emptyList() else nextSessions.filter { it.parentId == null && it.id in wasActive && it.id !in isActive }
-        .map { (identities[it.id] ?: it) to wasActive.getValue(it.id).since }
+      finishedRuns = if (activity == null) emptyList() else nextSessions.filter { it.parentId == null && it.id in wasActive && it.id !in isActive }
+        .map { session ->
+          val prior = wasActive.getValue(session.id)
+          val identity = identities[session.id] ?: session
+          val settled = activity.settled[session.id]?.takeIf { it.id == prior.turnId }
+          (settled?.let { identity.copy(outcome = it.outcome) } ?: identity) to prior.since
+        }
       // Reconciliation keeps “加载更多” progress; a full refresh restarts paging from the first page.
       val cursors = if (controlOnly && previous.sessionCursors.isNotEmpty()) previous.sessionCursors.takeIf { page.next != null }.orEmpty()
         else listOfNotNull(page.next).associateBy { "" }
@@ -2793,7 +2862,7 @@ class LagoonController private constructor(private val appContext: Context) {
         connection = if (previous.connection.stage == ConnectStage.READY) previous.connection else ConnectionStatus(ConnectStage.READY, System.currentTimeMillis()),
         sshActionRequired = null,
         projects = projects, workspaceCatalog = workspaceCatalog, sessions = nextSessions, knownParents = store.taskParents(serverId), tasks = states, shells = nextShells, notices = store.sessionNotices(serverId), collapsedSections = store.collapsedSections(serverId), sessionCursors = cursors, catalogComplete = cursors.isEmpty(),
-        permissions = nextPermissions, questions = nextQuestions,
+        workspaceCatalogNotice = workspaceCatalogNotice, permissions = nextPermissions, questions = nextQuestions,
         projectId = (previous.projectId ?: store.selectedProject(serverId))?.takeIf { id -> projects.any { it.id == id } } ?: projects.firstOrNull()?.id,
         scopeProjectId = previous.scopeProjectId?.takeIf { id -> projects.any { it.id == id } },
         sessionId = if (draftServerId == serverId) null else (previous.sessionId ?: store.selectedSession(serverId))?.takeIf { id -> nextSessions.any { it.id == id } }))
@@ -2960,6 +3029,7 @@ class LagoonController private constructor(private val appContext: Context) {
   /** The app came to the foreground: re-read the server unless that just happened, and resume live events. */
   fun onForeground() {
     foreground = true
+    monitorStart.foregroundOpportunity()
     synchronizeQuestionPresentation()
     backgroundStop?.cancel()
     val away = backgroundedAt.takeIf { it > 0 }?.let { System.currentTimeMillis() - it } ?: 0
@@ -2991,8 +3061,13 @@ class LagoonController private constructor(private val appContext: Context) {
   /** Called by [TaskMonitorService]: while it runs, the process (and the live stream) may stay up in background. */
   fun setMonitoring(active: Boolean) {
     monitoring = active
+    monitorStart.serviceRunning(active)
     if (active && stream?.isActive != true && state.value.connected) startStream(generation)
-    if (!active) monitorRequested.remove(TaskNotifications.ALL_SERVERS_ID)
+  }
+
+  internal fun monitoringStartFailed() {
+    setMonitoring(false)
+    monitorStart.failed()
   }
 
   /**
@@ -3023,17 +3098,13 @@ class LagoonController private constructor(private val appContext: Context) {
    * started from the foreground, so this runs on state changes while the app is visible.
    */
   private fun ensureMonitoring(state: LagoonState) {
-      val active = LiveUpdateContent.stageOf(state.globalSummary) == LiveUpdateStage.ACTIVE || state.globalBackgroundCount > 0
-      if (foreground && active && state.enabledProfiles.any { it.notifications } && TaskNotifications.ALL_SERVERS_ID !in monitorRequested) {
-        monitorRequested += TaskNotifications.ALL_SERVERS_ID
-        attempt { TaskMonitorService.startAll(appContext) }
-          .onFailure {
-            // 一次启动失败（例如前台服务启动窗口受限）不能把本轮监控永久锁死，下一轮状态变化再试。
-            monitorRequested.remove(TaskNotifications.ALL_SERVERS_ID)
-            Diagnostics.warn("Monitor", "无法启动全部服务器任务监控", it)
-          }
+    val active = LiveUpdateContent.stageOf(state.globalSummary) == LiveUpdateStage.ACTIVE || state.globalBackgroundCount > 0
+    if (foreground && active && state.enabledProfiles.any { it.notifications } && monitorStart.request()) {
+      attempt { TaskMonitorService.startAll(appContext) }.onFailure {
+        monitoringStartFailed()
+        Diagnostics.warn("Monitor", "无法启动全部服务器任务监控", it)
       }
-      if (!active) monitorRequested.remove(TaskNotifications.ALL_SERVERS_ID)
+    }
   }
   private fun startStream(token: Int) {
     stream?.cancel()
@@ -3105,7 +3176,7 @@ class LagoonController private constructor(private val appContext: Context) {
         if (pending && after.phase !in TaskState.TERMINAL_PHASES) after = TaskState(sessionId,
           if (pendingPermission) TaskPhase.WAITING_PERMISSION else TaskPhase.WAITING_QUESTION,
           if (pendingPermission) "等待权限确认" else "等待你的回答", before?.since ?: System.currentTimeMillis(),
-          activeAt = before?.activeAt ?: -1L, pendingInput = before?.pendingInput == true)
+          activeAt = before?.activeAt ?: -1L, pendingInput = before?.pendingInput == true, turnId = after.turnId)
         val next = after
         val enteringTerminal = next.phase in TERMINAL_PHASES && before?.phase !in TERMINAL_PHASES
         val activeAtOnly = !enteringTerminal && before != null && next.copy(activeAt = before.activeAt) == before
@@ -3972,6 +4043,9 @@ class LagoonController private constructor(private val appContext: Context) {
     val sync = transcriptSync?.takeIf { client.cacheableTranscripts }
     // Taken before the read: a deletion while it is in flight makes its write a no-op.
     val epoch = sync?.epoch(serverId, session.id) ?: 0L
+    val acpTranscript = state.value.server?.protocol?.isAcp == true
+    suspend fun readRecords(cursor: String? = null, size: Int = HarnessClient.MESSAGE_PAGE): ApiPage<MessageRecord> =
+      if (acpTranscript) client.messageRecords(session, cursor, size) else client.messageRecords(session.id, cursor, size)
     // The newest page of the projected timeline plus admitted-but-undelivered input, the Host's
     // todo list and the durable goal projection, like the official client's syncs.
     val (result, composer) = coroutineScope {
@@ -3981,7 +4055,7 @@ class LagoonController private constructor(private val appContext: Context) {
           }) throw CancellationException("Codex 会话选择已变化")
         // A cacheable conversation opens from its verified stored run plus only what is new on the server.
         if (sync != null && initialWindow) sync.open(client, serverId, session).also { opened = it; nextCursor = it.olderCursor }.messages
-        else client.messageRecords(session.id).let { nextCursor = it.next; records = it.items; reachedStart = it.next == null; it.items.map(MessageRecord::message) }
+        else readRecords().let { nextCursor = it.next; records = it.items; reachedStart = it.next == null; it.items.map(MessageRecord::message) }
       } }
       val context = async { attempt { client.composerContext(session.id) } }
       page.await() to context.await().getOrDefault(ComposerContext())
@@ -3996,7 +4070,7 @@ class LagoonController private constructor(private val appContext: Context) {
         var cursor = nextCursor
         var extra = 0
         while (cursor != null && extra < MAX_INITIAL_PAGES && needsOlderTurnRoot(merged) && current()) {
-          val older = attempt { client.messageRecords(session.id, cursor, HarnessClient.MESSAGE_PAGE) }.getOrElse { break }
+          val older = attempt { readRecords(cursor) }.getOrElse { break }
           if (older.items.isEmpty()) { nextCursor = older.next; reachedStart = older.next == null; break }
           merged.addAll(0, older.items.map(MessageRecord::message))
           records = older.items + records
@@ -4327,8 +4401,12 @@ class LagoonController private constructor(private val appContext: Context) {
         val pending = state.value.pendingAttachments[key].orEmpty().sumOf { it.size }
         val result = kotlinx.coroutines.withContext(Dispatchers.IO) { attempt { attachmentImporter.import(uri, pending) } }
         result.onSuccess { item ->
-          if (state.value.serverId == server) updateState { it.copy(pendingAttachments = it.pendingAttachments + (key to (it.pendingAttachments[key].orEmpty() + item))) }
-          else attachmentImporter.discard(listOf(item))
+          val current = state.value
+          if (current.serverId != server) attachmentImporter.discard(listOf(item))
+          else if (item.image && current.server?.protocol?.isAcp == true && (!current.connected || !current.capabilities.imageInput)) {
+            attachmentImporter.discard(listOf(item))
+            errors += "当前 ACP 连接未确认支持图片"
+          } else updateState { it.copy(pendingAttachments = it.pendingAttachments + (key to (it.pendingAttachments[key].orEmpty() + item))) }
         }.onFailure { errors += it.message ?: "无法添加附件" }
       }
       if (errors.isNotEmpty() && state.value.serverId == server) updateState { it.copy(error = errors.distinct().joinToString("\n")) }
@@ -4971,10 +5049,67 @@ class LagoonController private constructor(private val appContext: Context) {
     }?.id?.takeIf(String::isNotBlank)
   }
 
+  private suspend fun recordDshWorkspaceRecovery(op: OperationContext, error: ApiException, directory: String): Boolean {
+    val profile = op.route?.takeIf { it.protocol == HarnessProtocol.DSH } ?: return false
+    if (error.code != "session/workspace-attach-failed") return false
+    val id = (error.details?.opt("sessionId") as? String)
+      ?.takeIf { it.isNotBlank() && SessionContentSearchCodec.validSessionId(it) } ?: return false
+    val recovery = DshWorkspaceRecovery(profile, id, op.snapshot.sessionId, directory)
+    updateState { current ->
+      current.copy(dshWorkspaceRecoveries = current.dshWorkspaceRecoveries.filterNot(recovery::sameOperation) + recovery)
+    }
+    if (op.connectionCurrent(this)) checkDshWorkspaceRecovery(op, recovery)
+    return true
+  }
+
+  private suspend fun checkDshWorkspaceRecovery(op: OperationContext, recovery: DshWorkspaceRecovery) {
+    val read = attempt { findSession(op.client, recovery.sessionId) }
+    val session = read.getOrNull()?.let { scoped(op.serverId, it) }
+    val checked = recovery.copy(session = session, lookupError = if (session == null)
+      read.exceptionOrNull()?.let { userFacingError(it, "暂时无法读取会话") } ?: "暂时无法读取会话" else null)
+    op.commitConnection { current ->
+      current.copy(dshWorkspaceRecoveries = current.dshWorkspaceRecoveries.map { if (it == recovery) checked else it })
+    }
+  }
+
+  internal fun recoverDshWorkspaceSession(expected: DshWorkspaceRecovery) = act("dsh-workspace-recovery") { op ->
+    val recovery = op.snapshot.dshWorkspaceRecovery() ?: error("原 Harness 或会话已变化")
+    check(recovery == expected) { "原 Harness 或会话已变化" }
+    val session = recovery.session
+    if (session == null) {
+      checkDshWorkspaceRecovery(op, recovery)
+      return@act
+    }
+    if (!op.isCurrent(this)) return@act
+    val carryDraft = recovery.sourceSessionId == null
+    val draft = if (carryDraft) liveDraft(op.snapshot) else ""
+    val files = if (carryDraft) op.snapshot.attachments else emptyList()
+    val references = if (carryDraft) op.snapshot.references else emptyList()
+    val config = SessionConfiguration(op.snapshot.agent, op.snapshot.model, op.snapshot.agentChanged, op.snapshot.modelChanged)
+    if (carryDraft) store.rememberConfiguration(op.serverId, session.id, config)
+    op.commit { current ->
+      current.copy(sessions = (listOf(session) + current.sessions).distinctBy { it.id },
+        dshWorkspaceRecoveries = current.dshWorkspaceRecoveries - recovery,
+        pendingAttachments = if (files.isEmpty()) current.pendingAttachments else current.pendingAttachments -
+          attachmentKey(null) + (session.id to (current.pendingAttachments[session.id].orEmpty() + files).distinctBy { it.id }))
+    }
+    selectSession(session.id)
+    if (draft.isNotBlank()) updateDraft(draft, op.serverId, session.id)
+    if (references.isNotEmpty()) {
+      updateState { it.copy(references = (it.references + references).distinctBy { reference -> reference.path }) }
+      rememberReferences()
+    }
+  }
+
   fun createSession(title: String, onCreated: ((Session) -> Unit)? = null) = act("create", state.value.project?.directory) { op ->
     val project = op.snapshot.project ?: error("先选择项目")
-    val session = scoped(op.serverId, op.client.createSession(project.directory, title,
-      workspaceIdFor(op.snapshot, project.directory)))
+    check(op.snapshot.dshWorkspaceRecovery() == null) { "请先核对已经创建的会话" }
+    val session = try {
+      scoped(op.serverId, op.client.createSession(project.directory, title, workspaceIdFor(op.snapshot, project.directory)))
+    } catch (error: ApiException) {
+      if (recordDshWorkspaceRecovery(op, error, project.directory)) return@act
+      throw error
+    }
     op.commitConnection { it.copy(sessions = (listOf(session) + it.sessions).distinctBy { s -> s.id }) }
     if (op.isCurrent(this)) { selectSession(session.id); onCreated?.invoke(session) }
   }
@@ -5006,7 +5141,15 @@ class LagoonController private constructor(private val appContext: Context) {
     // Files picked on the blank draft page move to the new session so a failed first send keeps them.
     val draftFiles = op.snapshot.pendingAttachments[attachmentKey(null)].orEmpty()
     check(prompt.isNotBlank() || draftFiles.isNotEmpty()) { "请输入任务" }
-    val session = scoped(op.serverId, op.client.createSession(directory, title, workspaceIdFor(op.snapshot, directory)))
+    check(op.snapshot.dshWorkspaceRecovery() == null) { "请先核对已经创建的会话" }
+    val session = try {
+      scoped(op.serverId, op.client.createSession(directory, title, workspaceIdFor(op.snapshot, directory)))
+    } catch (error: ApiException) {
+      if (error.code != "session/workspace-attach-failed") throw error
+      if (op.isCurrent(this) && liveDraft().isBlank() && prompt.isNotBlank()) updateDraft(prompt, op.serverId, null)
+      if (recordDshWorkspaceRecovery(op, error, directory)) return@act
+      throw error
+    }
     op.commitConnection { it.copy(sessions = (listOf(session) + it.sessions).distinctBy { s -> s.id }) }
     if (op.isCurrent(this)) {
       store.rememberConfiguration(op.serverId, session.id, SessionConfiguration(agent, model, agent != null, model != null))
@@ -5115,10 +5258,7 @@ class LagoonController private constructor(private val appContext: Context) {
       op.commit { it.copy(agentChanged = false, modelChanged = false, references = emptyList()) }
     }
     if (op.isCurrent(this)) rememberCurrentSessionView()
-    if (foreground && op.connectionCurrent(this) && op.snapshot.server?.notifications == true) {
-      attempt { TaskMonitorService.start(appContext, op.serverId, session.id) }
-        .onFailure { Diagnostics.warn("Monitor", "无法启动任务监控服务", it) }
-    }
+    if (op.connectionCurrent(this) && op.snapshot.server?.notifications == true) ensureMonitoring(state.value)
     // The live stream normally projects the turn. If it is down, reconcile in the background instead of
     // holding the send operation (and the composer) on a 20-second follow snapshot timeout.
     if (op.isCurrent(this) && !state.value.streamConnected) {
@@ -5140,13 +5280,69 @@ class LagoonController private constructor(private val appContext: Context) {
     if (op.isCurrent(this)) onUpdated?.invoke()
   }
 
+  internal fun openQueueEdit(itemId: String, original: String, attachments: List<Attachment>) {
+    val current = state.value
+    val profile = current.server?.takeIf { it.protocol == HarnessProtocol.OPENCODE_NATIVE } ?: return
+    val target = SessionTarget(profile.id, current.sessionId ?: return)
+    if (target in current.queueEditDrafts) return
+    val draft = QueueEditDraft(profile, itemId, original, attachments, QueueAction.Edit(original))
+    updateState { it.copy(queueEditDrafts = it.queueEditDrafts + (target to draft)) }
+  }
+
+  internal fun updateQueueEdit(target: SessionTarget, text: String) {
+    updateState { current ->
+      val draft = current.queueEditDrafts[target] ?: return@updateState current
+      if (current.pending("queue-edit") || draft.edit.replacement != null) return@updateState current
+      current.copy(queueEditDrafts = current.queueEditDrafts +
+        (target to draft.copy(edit = QueueAction.Edit(text), error = null)))
+    }
+  }
+
+  internal fun discardQueueEdit(target: SessionTarget) {
+    if (state.value.pending("queue-edit")) return
+    updateState { it.copy(queueEditDrafts = it.queueEditDrafts - target) }
+  }
+
+  internal fun saveQueueEdit(target: SessionTarget) {
+    val current = state.value
+    val draft = current.queueEditDrafts[target] ?: return
+    if (current.pending("queue-edit")) return
+    act("queue-edit", surfaceError = false, onError = { error ->
+      updateState { latest ->
+        if (latest.queueEditDrafts[target]?.edit !== draft.edit) latest else latest.copy(
+          queueEditDrafts = latest.queueEditDrafts + (target to draft.copy(
+            error = if (error is CancellationException) "连接中断，编辑草稿已保留，请重新核对"
+            else userFacingError(error)
+          ))
+        )
+      }
+    }) { op ->
+      val session = op.snapshot.session ?: error("先打开会话")
+      check(op.serverId == target.serverId && session.id == target.sessionId &&
+        op.snapshot.server?.let(draft.profile::sameRoute) == true) { "连接或会话已变化，编辑草稿已保留" }
+      try {
+        if (!op.client.updateQueue(session.id, draft.itemId, draft.edit)) {
+          throw ApiException(501, "此服务器不支持修改排队消息")
+        }
+        updateState { it.copy(queueEditDrafts = it.queueEditDrafts - target) }
+      } finally {
+        allOverview.refresh(op.serverId)
+      }
+    }
+  }
+
   fun abort() = withSession("abort") { op, client, session ->
-    client.abort(session)
-    workRevision++
-    // ACP cancellation is a notification, not confirmation that the turn has ended.
-    // The eventual prompt result supplies the authoritative terminal state.
-    if (op.snapshot.server?.protocol?.isAcp != true)
-      op.commitConnection { withSummary(it.copy(tasks = it.tasks + (session.id to TaskState(session.id, TaskPhase.ABORTED, "任务已停止", it.tasks[session.id]?.since ?: System.currentTimeMillis(), System.currentTimeMillis())))) }
+    try {
+      val result = client.abort(session)
+      if (op.isCurrent(this)) showNotice(when (result) {
+        StopResult.REQUESTED -> "停止请求已发出，等待执行结果"
+        StopResult.NOT_INTERRUPTED -> "本次没有中止执行，正在同步状态"
+        StopResult.INTERRUPTED -> "服务已中止执行，正在同步结果"
+      })
+    } finally {
+      allOverview.refresh(op.serverId)
+      if (op.connectionCurrent(this)) reloadConversation(deep = false)
+    }
   }
   /** Renames [target] (a session id from the home list) or, by default, the open session. */
   fun rename(title: String, target: String? = null, onRenamed: (() -> Unit)? = null) = withSession("rename", target) { op, client, session ->
@@ -5227,6 +5423,7 @@ class LagoonController private constructor(private val appContext: Context) {
       check(created.id.isNotBlank() && created.id != session.id) { "分叉结果不是新的会话身份，请核对列表" }
       scoped(op.serverId, created)
     } catch (error: Throwable) {
+      if (error is ApiException && recordDshWorkspaceRecovery(op, error, session.directory)) return@withSession
       // The Host may already have created the child. Keep the original route/session blocked until
       // the user explicitly inspects the Host list; never queue or replay this mutation.
       updateState { it.copy(uncertainForks = (it.uncertainForks + expected).distinct()) }
@@ -5437,7 +5634,7 @@ class LagoonController private constructor(private val appContext: Context) {
 
 /** The independent reads of a control-plane load's first round trip. */
 private data class FirstRound(val version: String, val capabilities: Result<ApiCapabilities>, val page: Result<ApiPage<Session>>,
-  val active: Result<Set<String>>, val workspaces: Result<List<Project>?>)
+  val active: Result<ActivityRead>, val workspaces: Result<DisplayProjectCatalog?>)
 
 /** A first prompt submitted from the blank page before its target connection is interactive. */
 private data class PendingDraft(

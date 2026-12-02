@@ -91,6 +91,10 @@ class DeviceStoreTest {
     assertNull(moved.hostKeyFingerprint)
     store.saveDevice(moved)
     assertFalse(store.pinHostKeyIfUnchanged(device.toHostConfig(), key2))
+    store.saveDevice(moved.copy(enabled = false))
+    assertFalse(store.pinHostKeyIfUnchanged(moved.toHostConfig(), key2))
+    assertNull(store.findDevice("ssh-1")?.hostKeyFingerprint)
+    store.saveDevice(moved)
     assertTrue(store.pinHostKeyIfUnchanged(moved.toHostConfig(), key2))
     assertEquals("SHA256:second", store.findDevice("ssh-1")?.hostKeyFingerprint)
 

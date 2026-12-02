@@ -10,8 +10,8 @@ import java.util.concurrent.CancellationException
 
 /**
  * Read-only, bounded OpenCode discovery. The probe reads the registration file, probes the
- * registered loopback port with one bounded `GET /api/info`, and reports the installed binary.
- * No bootstrap, no process launch/stop, no tunnel and no credential beyond the file's own password.
+ * registered loopback port with one bounded anonymous `GET /api/info`, and reports the installed
+ * binary. The registration credential is only used by a verified attachment.
  */
 internal class SshHarnessProbe(
   private val transport: SshTransport,
@@ -54,7 +54,7 @@ internal class SshHarnessProbe(
           exit 0
         fi
         python3 - ${SshShell.quote(path.orEmpty())} <<'LAGOON_SSH_DISCOVERY_PY'
-        import base64, http.client, json, os, shutil, stat, subprocess, sys
+        import base64, http.client, json, os, shutil, stat, subprocess, sys, urllib.parse
         home = os.environ.get('HOME', '')
         state = os.environ.get('XDG_STATE_HOME') or (os.path.join(home, '.local', 'state') if home else '')
         path = sys.argv[1] or (os.path.join(state, 'opencode', 'service.json') if state else '')
@@ -100,23 +100,19 @@ internal class SshHarnessProbe(
             except OSError: return {'state':'unknown','issue':'unreadable'}
 
         def probe_info(record):
-            # One bounded anonymous/authenticated request to the registered loopback port. The
-            # password from the file is used only here and is never echoed in the result.
+            # One bounded anonymous request. The registration is not proof of listener identity.
             try:
                 value = json.loads(base64.b64decode(record['rawBase64']).decode('utf-8'))
                 if not isinstance(value, dict): return {'skipped': True}
                 url = value.get('url')
                 if not isinstance(url, str): return {'skipped': True}
-                authority = url.split('//', 1)[-1].split('/', 1)[0]
-                host, _, port = authority.rpartition(':')
-                if host.startswith('[') and host.endswith(']'): host = host[1:-1]
-                if host not in ('127.0.0.1', 'localhost', '::1'): return {'skipped': True}
-                port = int(port)
+                target = urllib.parse.urlsplit(url)
+                host, port = target.hostname, target.port
+                if (target.scheme != 'http' or target.username is not None or target.password is not None
+                    or target.query or target.fragment or target.path not in ('', '/')
+                    or host not in ('127.0.0.1', 'localhost', '::1') or not port):
+                    return {'skipped': True}
                 headers = {'Accept': 'application/json', 'Connection': 'close'}
-                password = value.get('password')
-                if isinstance(password, str) and password:
-                    headers['Authorization'] = 'Basic ' + base64.b64encode(
-                        ('opencode:' + password).encode('utf-8')).decode('ascii')
                 connection = http.client.HTTPConnection(host, port, timeout=3)
                 try:
                     connection.request('GET', '/api/info', headers=headers)
@@ -188,31 +184,27 @@ internal class SshHarnessProbe(
         val info = raw.optJSONObject("info")
         val probeOk = info?.opt("ok") as? Boolean
         val httpStatus = info?.opt("status") as? Int
-        val infoPid = (info?.opt("pid") as? Number)?.toInt()
+        val infoPid = when (val pid = info?.opt("pid")) {
+          is Int -> pid
+          is Long -> pid.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt()
+          else -> null
+        }
         val infoVersion = (info?.opt("version") as? String)?.takeIf { it.isNotBlank() }
         // 404 means the port answers but is not an OpenCode 2.x server; other error codes are the
         // service itself reporting a temporary problem, which is not a protocol mismatch.
         val protocolMismatch = info?.opt("protocol") == false || httpStatus == 404
-        val authenticated = when {
-          httpStatus == null -> null
-          httpStatus == 200 -> true
-          httpStatus == 401 || httpStatus == 403 -> false
-          else -> null
-        }
         val listening = when {
           probeOk == false -> false
           httpStatus != null -> true
           else -> null
         }
-        val stale = httpStatus == 200 && registration != null &&
-          (infoPid != null && infoPid != registration.pid ||
-            infoVersion != null && registration.version != null && infoVersion != registration.version)
+        val identity = JSONObject().put("pid", infoPid).put("version", infoVersion)
+        val stale = httpStatus == 200 && registration?.validateInfo(httpStatus, identity)?.compatible == DiscoveryValue.NO
         val issue = when {
           untrusted -> SshDiscoveryIssue.PERMISSIONS_TOO_OPEN
           state == SshDiscoveryState.PRESENT && registration == null -> SshDiscoveryIssue.INVALID_DATA
           protocolMismatch -> SshDiscoveryIssue.PROTOCOL_MISMATCH
           stale -> SshDiscoveryIssue.REGISTRATION_STALE
-          authenticated == false -> SshDiscoveryIssue.AUTHENTICATION_FAILED
           else -> issue(raw)
         }
         val openCode = SshOpenCodeObservation(
@@ -222,13 +214,13 @@ internal class SshHarnessProbe(
           registrationPath = path,
           issue = issue,
           listening = listening,
-          authenticated = if (untrusted) null else authenticated,
           infoPid = infoPid,
           infoVersion = infoVersion,
           protocolMismatch = protocolMismatch,
           registrationStale = stale,
           binaryPath = (binary?.opt("path") as? String)?.takeIf { it.startsWith('/') && it.length <= 4096 },
           binaryVersion = (binary?.opt("version") as? String)?.takeIf { it.isNotBlank() && it.length <= 200 },
+          binaryInstalled = binary?.opt("installed") as? Boolean,
           permissionsLoose = loose
         )
         val legacy = root.getJSONObject("dshLegacy")

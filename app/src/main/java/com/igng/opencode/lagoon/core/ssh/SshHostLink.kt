@@ -50,6 +50,11 @@ internal class SshHostLink(
   @Volatile private var transport: SshTransport? = null
   @Volatile private var endpoint: SshDshEndpoint? = null
   @Volatile private var openCodeEndpoint: OpenCodeSshRegistration? = null
+  internal fun openCodeEndpointMatches(url: java.net.URI): Boolean {
+    val registered = openCodeEndpoint ?: return false
+    fun normalizedHost(host: String) = if (host == "localhost") "127.0.0.1" else host.removePrefix("[").removeSuffix("]")
+    return normalizedHost(registered.host) == normalizedHost(url.host) && registered.port == url.port
+  }
   /** Browser cookie minted for the current remote dsh. Kept on the link, never in the server
    *  credential store: a new dsh process invalidates the launch token but this cookie still works. */
   @Volatile private var rememberedCookie: String = ""
@@ -173,7 +178,7 @@ internal class SshHostLink(
 
   val isOpenCode: Boolean get() = profile.protocol == HarnessProtocol.OPENCODE_NATIVE
   fun capabilities(): ApiCapabilities = client?.capabilities()
-    ?: if (isOpenCode) ApiCapabilities.BASELINE else DshApi.TUNNEL_CAPABILITIES
+    ?: if (isOpenCode) ApiCapabilities.UNKNOWN_NATIVE else DshApi.TUNNEL_CAPABILITIES
 
   /** Starts connecting in the background; safe to call repeatedly. */
   fun start() {
@@ -358,13 +363,16 @@ internal class SshHostLink(
       }
 
       publish(SshLinkPhase.CONNECTING, SshLinkStep.LOGIN, "正在登录 DSH", attempt = attempt)
-      val api = createClient(nextEndpoint)
+      val api = createClient(nextEndpoint, nextTransport)
       try {
         // Exchanging the launch token is the login check; `health()` is a full `session/list` and
         // the first catalog read follows immediately, so it must not run here as well.
         withTimeout(45_000) { api.probeAuth() }
       } catch (error: Throwable) {
         runCatching { api.close() }
+        if ((error as? ApiException)?.code == DshApi.AUTH_TOKEN_ROTATED) rememberedCookie = ""
+        forwarderPool.evictAll()
+        forwarder?.dropConnections()
         throw dshLoginFailure(error)
       }
       if (closed) {
@@ -417,8 +425,10 @@ internal class SshHostLink(
       SshHarnessProbe(nextTransport).discover(profile.sshServicePath).openCode
     }
     if (observation.listening == false) {
+      val advice = if (profile.sshServicePath == null) "请在设备上运行 opencode service start"
+        else "请在设备上管理此实例，然后刷新连接"
       throw SshFailure(SshFailureKind.UNRESPONSIVE,
-        "OpenCode 服务没有在运行（注册可能已过期）；请在设备上运行 opencode service start", retryable = true)
+        "OpenCode 服务没有在运行（注册可能已过期）；$advice", retryable = true)
     }
     var registration = observation.registration ?: throw SshFailure(SshFailureKind.OTHER,
       "OpenCode 注册文件不可用（${observation.issue.name.lowercase()}）",
@@ -437,7 +447,9 @@ internal class SshHostLink(
           SshHarnessProbe(nextTransport).discover(profile.sshServicePath).openCode
         }
         val fresh = observation.registration
-        if (fresh == null || fresh.pid == registration.pid && fresh.port == registration.port) throw stale.failure
+        if (fresh == null || (fresh.pid == registration.pid && fresh.port == registration.port &&
+            fresh.host == registration.host && fresh.generationId == registration.generationId &&
+            fresh.version == registration.version && fresh.password == registration.password)) throw stale.failure
         registration = fresh
       }
     }
@@ -511,7 +523,7 @@ internal class SshHostLink(
     }
   }
 
-  private fun createClient(endpoint: SshDshEndpoint): DshApi {
+  private fun createClient(endpoint: SshDshEndpoint, owner: SshTransport): DshApi {
     val local = forwarder ?: throw SshFailure(SshFailureKind.TUNNEL, "本地隧道尚未建立")
     val runtime = profile.copy(
       url = "http://127.0.0.1:${local.port}",
@@ -529,11 +541,16 @@ internal class SshHostLink(
       connectionPool = forwarderPool,
       // A cold tunnel can spend the whole first-frame window on the handshake before `open`.
       eventsReadyTimeoutMillis = 45_000L,
-      onCookie = { value -> rememberedCookie = value },
+      onCookie = { value -> if (transport === owner) rememberedCookie = value },
       // The recorded process is replaced: drop this generation and let the bootstrap hand out a
       // fresh launch token. Keeping the dead token would 401 on every later call.
       onAuthTokenRotated = {
-        lost(SshFailure(SshFailureKind.LOGIN, "远端 dsh web 已重启，正在重新读取启动令牌"))
+        if (transport === owner) {
+          rememberedCookie = ""
+          if (mutableStatus.value.isConnected) {
+            lost(SshFailure(SshFailureKind.LOGIN, "远端 dsh web 已重启，正在重新读取启动令牌"), owner)
+          }
+        }
       }
     )
   }

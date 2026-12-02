@@ -59,10 +59,92 @@ class CodexApiTest {
     api.send(session, "change direction")
     assertEquals("turn/steer", transport.calls.last().first)
     assertEquals("turn-1", transport.calls.last().second.getString("expectedTurnId"))
-    api.abort(session)
+    assertEquals(StopResult.REQUESTED, api.abort(session))
     assertEquals("turn-1", transport.calls.last().second.getString("turnId"))
     // Acknowledging interrupt does not mean the turn has ended.
     assertTrue("thread-1" in api.activeSessions())
+    api.close()
+  }
+
+  @Test fun workspacesReuseFirstPageAndReadBothThreadListsWithoutExperimentalMethods() = runBlocking {
+    val transport = Fake()
+    transport.response = { method, params ->
+      assertEquals("thread/list", method)
+      fun thread(id: String, path: String) = JSONObject().put("id", id).put("cwd", path)
+      when {
+        params.getBoolean("archived") -> JSONObject().put("data", JSONArray().put(thread("3", "/old")))
+        params.has("cursor") -> JSONObject().put("data", JSONArray().put(thread("2", "/live")))
+        else -> JSONObject().put("data", JSONArray().put(thread("1", "/live"))).put("nextCursor", "next")
+      }
+    }
+    val api = CodexApi(transport)
+    assertEquals(listOf("/live", "/old"), api.projectsForDisplay(api.rootSessionsPage()).map { it.directory })
+    assertEquals(3, transport.calls.size)
+    assertFalse(api.capabilities().fileReferences)
+    assertFalse(api.capabilities().fileSearch)
+    assertTrue(api.capabilities().fileBrowser)
+    api.close()
+  }
+
+  @Test fun workspacesHandleEmptyOrArchivedOnlyHistoryAndSurfaceAuthorizationErrors() = runBlocking {
+    val transport = Fake()
+    var archive: JSONObject? = null
+    var authorized = true
+    transport.response = { method, params ->
+      assertEquals("thread/list", method)
+      if (!authorized) throw ApiException(401, "Please log in")
+      val rows = JSONArray()
+      if (params.getBoolean("archived")) archive?.let(rows::put)
+      JSONObject().put("data", rows)
+    }
+    val api = CodexApi(transport)
+    assertTrue(api.projects().isEmpty())
+    archive = JSONObject().put("id", "old").put("cwd", "/archived-only")
+    assertEquals(listOf("/archived-only"), api.projects().map { it.directory })
+    authorized = false
+    assertEquals(401, (runCatching { api.projects() }.exceptionOrNull() as ApiException).status)
+    api.close()
+  }
+
+  @Test fun activityReadFindsOnlyTheExactPersistedTurnOutsideTheCurrentProcess() = runBlocking {
+    val transport = Fake()
+    var historyId = "previous"
+    transport.response = { method, params ->
+      assertEquals("thread/turns/list", method)
+      assertEquals(session.id, params.getString("threadId"))
+      JSONObject().put("data", JSONArray().put(JSONObject().put("id", historyId).put("status", "completed")))
+    }
+    val api = CodexApi(transport)
+    val tracked = mapOf(session.id to TaskState(session.id, TaskPhase.THINKING, turnId = "current"))
+    assertEquals(StopResult.NOT_INTERRUPTED, api.abort(session))
+    val unknown = api.readActivity(tracked)
+    assertEquals(ActivityScope.OBSERVED, unknown.scope)
+    assertTrue(unknown.settled.isEmpty())
+    historyId = "current"
+    assertEquals(SettledTurn("current", "succeeded"), api.readActivity(tracked).settled[session.id])
+    assertEquals(2, transport.calls.size)
+    api.close()
+  }
+
+  @Test fun switchingAwayKeepsTheRunningSubscriptionUntilItsMatchingTurnCompletes() = runBlocking {
+    val transport = Fake()
+    val api = CodexApi(transport)
+    val released = CompletableDeferred<String>()
+    transport.beforeUnsubscribe = { released.complete(it) }
+    api.selectCodexSession(session)
+    api.send(session, "first")
+    api.selectCodexSession(Session("second", "/repo", "Second", 0))
+    assertFalse(released.isCompleted)
+    transport.frames.emit(JSONObject().put("method", "turn/completed").put("params", JSONObject()
+      .put("threadId", session.id).put("turn", JSONObject().put("id", "turn-1").put("status", "completed"))))
+    assertEquals(session.id, withTimeout(3_000) { released.await() })
+    transport.response = { method, _ ->
+      if (method == "turn/start") JSONObject().put("turn", JSONObject().put("id", "turn-2"))
+      else JSONObject()
+    }
+    api.send(session, "next")
+    assertEquals(listOf(session.id), transport.unsubscribed)
+    assertEquals(2, transport.calls.count { it.first == "thread/resume" })
     api.close()
   }
 

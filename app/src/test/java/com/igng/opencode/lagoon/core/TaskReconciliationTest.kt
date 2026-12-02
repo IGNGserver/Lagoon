@@ -21,6 +21,17 @@ class TaskReconciliationTest {
     }
   }
 
+  @Test fun aPartialOrUnavailableListSettlesOnlyAnExactTrackedTurn() {
+    val tracked = mapOf("root" to background().copy(turnId = "current"))
+    fun phase(scope: ActivityScope, turn: SettledTurn? = null) =
+      TaskReconciliation.reconcile(tracked, listOf(root), emptySet(), emptyMap(), now = 20_000,
+        scope = scope, settled = turn?.let { mapOf("root" to it) }.orEmpty()).getValue("root")
+
+    assertTrue(phase(ActivityScope.UNAVAILABLE).uncertain)
+    assertTrue(phase(ActivityScope.OBSERVED, SettledTurn("old", "succeeded")).active)
+    assertEquals(TaskPhase.ABORTED, phase(ActivityScope.OBSERVED, SettledTurn("current", "interrupted")).phase)
+  }
+
   @Test fun childrenSettleBeforeParentsRegardlessOfInsertionOrder() {
     val states = read(linkedMapOf("root" to background(), "child" to TaskState("child", TaskPhase.SUBAGENT)), listOf(root, child))
     assertFalse(states.getValue("root").active)

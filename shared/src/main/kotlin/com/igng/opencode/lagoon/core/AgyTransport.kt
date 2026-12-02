@@ -17,8 +17,9 @@ interface AgyTransport : Closeable {
   val promptCompletesOnResponse: Boolean get() = true
   val filesAvailable: Boolean get() = false
   val terminalAvailable: Boolean get() = false
-  suspend fun discoverCapabilities() = Unit
-  suspend fun health() { call("session/list", JSONObject()) }
+  suspend fun initialize() = Unit
+  /** Optional legacy catalog read for directory-filtered lists. Values are already filesystem paths. */
+  suspend fun enrichWorkspaceCatalog(response: JSONObject): JSONObject = response
   suspend fun terminalCall(endpoint: String, args: JSONObject): Any? = throw ApiException(501, "此 ACP 连接不支持终端")
   suspend fun terminalOpen(endpoint: String, args: JSONObject, onItem: (JSONObject) -> Unit, onClosed: (Throwable?) -> Unit): WebSocket =
     throw ApiException(501, "此 ACP 连接不支持终端")

@@ -22,6 +22,8 @@ interface CodexTransport : Closeable {
   /** Subscribe to a thread's notifications without owning or stopping the remote thread. */
   suspend fun subscribe(threadId: String)
   suspend fun unsubscribe(threadId: String)
+  /** Release the local lease and, for loaded threads, the App Server subscription. */
+  suspend fun releaseThread(threadId: String, loaded: Boolean) = unsubscribe(threadId)
   /** JSON-RPC notifications and server requests, normalized to {method, params, id?}. */
   fun events(): Flow<JSONObject>
 }

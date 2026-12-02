@@ -55,6 +55,13 @@ Lagoon 从今往后**只支持经由 SSH 连接设备**。历史上的 DSH Remot
 - 一台设备上的所有 Harness（DSH / OpenCode Native / OpenCode ACP / Codex / Antigravity）**共享同一条已认证物理 SSH 会话**（`SshTransportPool`），并统一具备状态流、SSH 保活（keepalive）与切网恢复能力。
 - 设备可以拥有 **0 个 Harness**；移除最后一个 Harness 保留设备本身；只有显式「移除这台设备」才删除 SSH 配置、凭据与全部 Harness。
 
+### 就绪与活动状态
+
+- 「测试 SSH」检查当前端点的主机指纹和 SSH 登录。「刷新发现」读取服务注册、匿名探活并检查 CLI。连接状态由所选 Harness 的协议确认。
+- DSH 和 OpenCode Native 通过各自的 SSH 隧道访问 loopback 服务。DSH 可启动或复用 Lagoon 管理的实例。OpenCode Native 附着指定注册的实例，先校验监听进程归属，再用受保护的读取确认认证。默认 OpenCode 实例可显式启动或重启。
+- Codex、Antigravity ACP 与 OpenCode ACP 使用跟随 SSH 通道的 stdio 进程。Codex 用账户状态确认登录。ACP 按握手协商历史与图片能力，并在开始使用时报告登录错误。
+- OpenCode Native 与 DSH 的完整活动清单可用来对账。Codex 用观察到的运行状态及匹配轮次的历史或事件确认结果。ACP 的活动只覆盖当前连接观察到的会话。停止回执与轮次终态分别处理。
+
 ## 4. 存储落点（单一真源）
 
 | 数据 | 存储位置 | 权威性 |
