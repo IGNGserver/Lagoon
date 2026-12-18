@@ -108,6 +108,23 @@ dependencies {
   testImplementation("org.xerial:sqlite-jdbc:3.46.1.0")
 }
 
+tasks.register("exportReleaseApkPath") {
+  dependsOn("assembleRelease")
+  val targetFile = providers.environmentVariable("LAGOON_RELEASE_APK_PATH_FILE")
+  doLast {
+    val apk = layout.buildDirectory.file("outputs/apk/release/app-release.apk").get().asFile
+    check(apk.isFile) { "Release APK 不存在：${apk.absolutePath}" }
+    val target = targetFile.orNull
+    if (target.isNullOrBlank()) {
+      println(apk.absolutePath)
+    } else {
+      val file = file(target)
+      file.parentFile.mkdirs()
+      file.writeText(apk.absolutePath)
+    }
+  }
+}
+
 tasks.register("printReleaseApkPath") {
   doLast { println(layout.buildDirectory.file("outputs/apk/release/app-release.apk").get().asFile.absolutePath) }
 }
