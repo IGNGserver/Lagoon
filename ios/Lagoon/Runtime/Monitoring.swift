@@ -70,11 +70,20 @@ extension SessionStore {
         detach(id)
         persist()
         guard library.reconnect.contains(id), !suspended, Self.transient(error) else { return }
+        reconnect(id, immediately: false)
+    }
+
+    private func reconnect(_ id: String, immediately: Bool) {
+        guard retry[id] == nil else { return }
         retry[id] = Task {
             defer { if !Task.isCancelled { retry[id] = nil } }
-            for delay in [1, 3, 8, 20, 45] {
+            let backoff = [1, 3, 8, 20, 45]
+            for delay in immediately ? [0] + backoff : backoff {
                 do {
-                    try await Task.sleep(for: .milliseconds(delay * 1000 + Int.random(in: 0..<500)))
+                    if delay > 0 {
+                        try await Task.sleep(for: .milliseconds(delay * 1000 + Int.random(in: 0..<500)))
+                    }
+                    guard !Task.isCancelled, library.reconnect.contains(id) else { return }
                     try await connect(id, automatic: true)
                     return
                 } catch { if Task.isCancelled || !Self.transient(error) { return } }
@@ -127,11 +136,8 @@ extension SessionStore {
         suspended = false
         if locked { load() }
         guard !locked else { return }
-        for id in library.reconnect where links[id] == nil && retry[id] == nil {
-            Task {
-                do { try await connect(id, automatic: true) }
-                catch { if !locked, !suspended { errors[id] = Self.message(error) } }
-            }
+        for id in library.reconnect where links[id] == nil {
+            reconnect(id, immediately: true)
         }
     }
 

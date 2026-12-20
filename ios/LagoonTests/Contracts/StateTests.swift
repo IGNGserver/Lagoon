@@ -160,6 +160,35 @@ final class StateTests: XCTestCase {
 }
 
 final class SessionStoreTests: XCTestCase {
+    @MainActor func testResumeRetriesTimeoutButStopsAtAuthenticationFailure() async throws {
+        actor Attempts {
+            var count = 0
+            func next() throws -> any SSHLease {
+                count += 1
+                throw count == 1 ? SSHTransportError.timedOut : SSHTransportError.authentication
+            }
+        }
+        let attempts = Attempts()
+        let io = MemoryLibrary()
+        let device = SshDevice(name: "A", address: SSHAddress(host: "host", username: "me"),
+                               pin: SSHHostKey(algorithm: "a", fingerprint: "b"),
+                               harnesses: [DeviceHarness(id: "native", protocolKind: .native)])
+        io.saved.graph.devices = [device]
+        io.saved.reconnect = ["native"]
+        io.secrets[device.credentialID] = LoginSecret(password: UUID().uuidString)
+        let store = SessionStore(io: io, surfaces: MemorySurfaces(), lease: { _, _, _ in try await attempts.next() },
+                                 attach: { _, _ in throw ClientFailure.unsupported })
+        store.resume()
+        store.resume()
+        let retry = try XCTUnwrap(store.retry["native"])
+        await retry.value
+        let total = await attempts.count
+        XCTAssertEqual(total, 2)
+        XCTAssertNil(store.retry["native"])
+        XCTAssertFalse(io.saved.reconnect.contains("native"))
+        XCTAssertNil(store.links["native"])
+    }
+
     @MainActor func testDraftOwnershipSwitchesAndKeychainRollback() async throws {
         let io = MemoryLibrary()
         let surfaces = MemorySurfaces()

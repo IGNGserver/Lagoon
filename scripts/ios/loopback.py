@@ -51,7 +51,10 @@ class Login(asyncssh.SSHServer):
             return False
         self.fixture.mark("login")
         if self.fixture.api.finished:
+            self.fixture.mark("reconnected")
             self.fixture.reopened = True
+            # Require another protected history read after the UI relaunch.
+            self.fixture.api.reconciled = False
         return True
 
 

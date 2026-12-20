@@ -167,7 +167,7 @@ struct SessionList: View {
             }.padding(.vertical, 3)
         }
         .buttonStyle(.plain)
-        .accessibilityIdentifier("session." + key.sessionID)
+        .accessibilityIdentifier((store.connection(key) == nil ? "cachedSession." : "session.") + key.sessionID)
         .contextMenu {
             Button("Open") { window.show(.conversation(key), in: .sessions) }
             if multiple { Button("Open in New Window", systemImage: "macwindow.badge.plus") { openWindow(value: key) } }

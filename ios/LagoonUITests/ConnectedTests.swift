@@ -75,7 +75,8 @@ final class ConnectedTests: XCTestCase {
         app.terminate()
         app.launch()
         tap("session.ses_fixture")
-        XCTAssertTrue(prompt.waitForExistence(timeout: timeout))
+        let reopened = app.descendants(matching: .any).matching(identifier: "prompt").firstMatch
+        XCTAssertTrue(reopened.waitForExistence(timeout: timeout), "Composer in the new process")
         expect("Fixture complete")
         XCTAssertFalse(app.buttons["review.per_fixture"].exists)
     }
