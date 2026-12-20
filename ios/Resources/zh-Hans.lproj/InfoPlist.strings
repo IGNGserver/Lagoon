@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "通过 SSH 连接你添加到 Lagoon 的局域网开发设备。";
+"NSFaceIDUsageDescription" = "解锁本机上受保护的 SSH 凭据。";

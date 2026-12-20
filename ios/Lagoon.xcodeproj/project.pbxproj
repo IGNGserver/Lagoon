@@ -1,0 +1,648 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		1E1000000000000000000012 /* dsh-0.2.1-rc.5-contract.json in Resources */ = { isa = PBXBuildFile; fileRef = 1E1000000000000000000011 /* dsh-0.2.1-rc.5-contract.json */; };
+		1E1000000000000000000014 /* dsh-0.2.1-rc.5-fork-contract.json in Resources */ = { isa = PBXBuildFile; fileRef = 1E1000000000000000000013 /* dsh-0.2.1-rc.5-fork-contract.json */; };
+		1E1000000000000000000016 /* dsh-0.2.1-rc.5-goal-contract.json in Resources */ = { isa = PBXBuildFile; fileRef = 1E1000000000000000000015 /* dsh-0.2.1-rc.5-goal-contract.json */; };
+		1E1000000000000000000018 /* dsh-0.2.1-rc.5-schedule-contract.json in Resources */ = { isa = PBXBuildFile; fileRef = 1E1000000000000000000017 /* dsh-0.2.1-rc.5-schedule-contract.json */; };
+		1E100000000000000000001A /* dsh-0.2.1-rc.5-search-contract.json in Resources */ = { isa = PBXBuildFile; fileRef = 1E1000000000000000000019 /* dsh-0.2.1-rc.5-search-contract.json */; };
+		1E100000000000000000001C /* dsh-0.2.1-rc.5-terminal-contract.json in Resources */ = { isa = PBXBuildFile; fileRef = 1E100000000000000000001B /* dsh-0.2.1-rc.5-terminal-contract.json */; };
+		1E100000000000000000001E /* dsh-0.2.1-rc.5-workspace-contract.json in Resources */ = { isa = PBXBuildFile; fileRef = 1E100000000000000000001D /* dsh-0.2.1-rc.5-workspace-contract.json */; };
+		1E1000000000000000000020 /* dsh-0.2.2-rc.1-session-contract.json in Resources */ = { isa = PBXBuildFile; fileRef = 1E100000000000000000001F /* dsh-0.2.2-rc.1-session-contract.json */; };
+		1E1000000000000000000022 /* opencode-2.2.6-contract.json in Resources */ = { isa = PBXBuildFile; fileRef = 1E1000000000000000000021 /* opencode-2.2.6-contract.json */; };
+		1E1000000000000000000024 /* opencode-2.2.6-native-services-contract.json in Resources */ = { isa = PBXBuildFile; fileRef = 1E1000000000000000000023 /* opencode-2.2.6-native-services-contract.json */; };
+		1E1000000000000000000026 /* task-event-contract.json in Resources */ = { isa = PBXBuildFile; fileRef = 1E1000000000000000000025 /* task-event-contract.json */; };
+		1E1000000000000000000030 /* NIOCore in Frameworks */ = { isa = PBXBuildFile; productRef = 1E100000000000000000002F /* NIOCore */; };
+		1E1000000000000000000032 /* NIOEmbedded in Frameworks */ = { isa = PBXBuildFile; productRef = 1E1000000000000000000031 /* NIOEmbedded */; };
+		1E1000000000000000000034 /* NIOHTTP1 in Frameworks */ = { isa = PBXBuildFile; productRef = 1E1000000000000000000033 /* NIOHTTP1 */; };
+		1E1000000000000000000036 /* NIOWebSocket in Frameworks */ = { isa = PBXBuildFile; productRef = 1E1000000000000000000035 /* NIOWebSocket */; };
+		1E100000000000000000003E /* LagoonActivity.appex in Embed App Extensions */ = { isa = PBXBuildFile; fileRef = 1E1000000000000000000003 /* LagoonActivity.appex */; settings = { ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		1E1000000000000000000045 /* NIOCore in Frameworks */ = { isa = PBXBuildFile; productRef = 1E1000000000000000000044 /* NIOCore */; };
+		1E1000000000000000000047 /* NIOEmbedded in Frameworks */ = { isa = PBXBuildFile; productRef = 1E1000000000000000000046 /* NIOEmbedded */; };
+		1E1000000000000000000049 /* NIOHTTP1 in Frameworks */ = { isa = PBXBuildFile; productRef = 1E1000000000000000000048 /* NIOHTTP1 */; };
+		1E100000000000000000004B /* NIOWebSocket in Frameworks */ = { isa = PBXBuildFile; productRef = 1E100000000000000000004A /* NIOWebSocket */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		1E100000000000000000003C /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1E100000000000000000003A /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 1E100000000000000000003B;
+			remoteInfo = LagoonActivity;
+		};
+		1E100000000000000000005C /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1E100000000000000000003A /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 1E1000000000000000000043;
+			remoteInfo = Lagoon;
+		};
+		1E1000000000000000000065 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1E100000000000000000003A /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 1E1000000000000000000043;
+			remoteInfo = Lagoon;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		1E100000000000000000003F /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				1E100000000000000000003E /* LagoonActivity.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		1E1000000000000000000001 /* Lagoon.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Lagoon.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1E1000000000000000000002 /* LagoonCore.app */ = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LagoonCore.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1E1000000000000000000003 /* LagoonActivity.appex */ = { isa = PBXFileReference; explicitFileType = wrapper.appex; includeInIndex = 0; path = LagoonActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		1E1000000000000000000004 /* LagoonTests.xctest */ = { isa = PBXFileReference; explicitFileType = wrapper.xctest; includeInIndex = 0; path = LagoonTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		1E1000000000000000000005 /* LagoonUITests.xctest */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.xctest;
+			includeInIndex = 0;
+			path = LagoonUITests.xctest;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		1E100000000000000000000D /* Project.xcconfig */ = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Project.xcconfig; sourceTree = "<group>"; };
+		1E100000000000000000000E /* App.xcconfig */ = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App.xcconfig; sourceTree = "<group>"; };
+		1E100000000000000000000F /* App.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = App.plist; sourceTree = "<group>"; };
+		1E1000000000000000000010 /* Activity.plist */ = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Activity.plist; sourceTree = "<group>"; };
+		1E1000000000000000000011 /* dsh-0.2.1-rc.5-contract.json */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.json;
+			path = "../app/src/test/resources/dsh-0.2.1-rc.5-contract.json";
+			sourceTree = SOURCE_ROOT;
+		};
+		1E1000000000000000000013 /* dsh-0.2.1-rc.5-fork-contract.json */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.json;
+			path = "../app/src/test/resources/dsh-0.2.1-rc.5-fork-contract.json";
+			sourceTree = SOURCE_ROOT;
+		};
+		1E1000000000000000000015 /* dsh-0.2.1-rc.5-goal-contract.json */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.json;
+			path = "../app/src/test/resources/dsh-0.2.1-rc.5-goal-contract.json";
+			sourceTree = SOURCE_ROOT;
+		};
+		1E1000000000000000000017 /* dsh-0.2.1-rc.5-schedule-contract.json */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.json;
+			path = "../app/src/test/resources/dsh-0.2.1-rc.5-schedule-contract.json";
+			sourceTree = SOURCE_ROOT;
+		};
+		1E1000000000000000000019 /* dsh-0.2.1-rc.5-search-contract.json */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.json;
+			path = "../app/src/test/resources/dsh-0.2.1-rc.5-search-contract.json";
+			sourceTree = SOURCE_ROOT;
+		};
+		1E100000000000000000001B /* dsh-0.2.1-rc.5-terminal-contract.json */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.json;
+			path = "../app/src/test/resources/dsh-0.2.1-rc.5-terminal-contract.json";
+			sourceTree = SOURCE_ROOT;
+		};
+		1E100000000000000000001D /* dsh-0.2.1-rc.5-workspace-contract.json */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.json;
+			path = "../app/src/test/resources/dsh-0.2.1-rc.5-workspace-contract.json";
+			sourceTree = SOURCE_ROOT;
+		};
+		1E100000000000000000001F /* dsh-0.2.2-rc.1-session-contract.json */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.json;
+			path = "../app/src/test/resources/dsh-0.2.2-rc.1-session-contract.json";
+			sourceTree = SOURCE_ROOT;
+		};
+		1E1000000000000000000021 /* opencode-2.2.6-contract.json */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.json;
+			path = "../app/src/test/resources/opencode-2.2.6-contract.json";
+			sourceTree = SOURCE_ROOT;
+		};
+		1E1000000000000000000023 /* opencode-2.2.6-native-services-contract.json */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.json;
+			path = "../app/src/test/resources/opencode-2.2.6-native-services-contract.json";
+			sourceTree = SOURCE_ROOT;
+		};
+		1E1000000000000000000025 /* task-event-contract.json */ = { isa = PBXFileReference; lastKnownFileType = text.json; path = "../docs/task-event-contract.json"; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		1E1000000000000000000006 /* Lagoon */ = { isa = PBXFileSystemSynchronizedRootGroup; path = Lagoon; sourceTree = "<group>"; };
+		1E1000000000000000000007 /* Resources */ = { isa = PBXFileSystemSynchronizedRootGroup; path = Resources; sourceTree = "<group>"; };
+		1E1000000000000000000008 /* ActivityShared */ = { isa = PBXFileSystemSynchronizedRootGroup; path = ActivityShared; sourceTree = "<group>"; };
+		1E1000000000000000000009 /* LagoonActivity */ = { isa = PBXFileSystemSynchronizedRootGroup; path = LagoonActivity; sourceTree = "<group>"; };
+		1E100000000000000000000A /* ActivityResources */ = { isa = PBXFileSystemSynchronizedRootGroup; path = ActivityResources; sourceTree = "<group>"; };
+		1E100000000000000000000B /* LagoonTests */ = { isa = PBXFileSystemSynchronizedRootGroup; path = LagoonTests; sourceTree = "<group>"; };
+		1E100000000000000000000C /* LagoonUITests */ = { isa = PBXFileSystemSynchronizedRootGroup; path = LagoonUITests; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		1E1000000000000000000038 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1E1000000000000000000030 /* NIOCore in Frameworks */,
+				1E1000000000000000000032 /* NIOEmbedded in Frameworks */,
+				1E1000000000000000000034 /* NIOHTTP1 in Frameworks */,
+				1E1000000000000000000036 /* NIOWebSocket in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1E100000000000000000004D /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1E1000000000000000000045 /* NIOCore in Frameworks */,
+				1E1000000000000000000047 /* NIOEmbedded in Frameworks */,
+				1E1000000000000000000049 /* NIOHTTP1 in Frameworks */,
+				1E100000000000000000004B /* NIOWebSocket in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1E1000000000000000000054 /* Frameworks */ = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		1E100000000000000000005A /* Frameworks */ = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		1E1000000000000000000063 /* Frameworks */ = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		1E1000000000000000000027 /* Contracts */ = {
+			isa = PBXGroup;
+			children = (
+				1E1000000000000000000011 /* dsh-0.2.1-rc.5-contract.json */,
+				1E1000000000000000000013 /* dsh-0.2.1-rc.5-fork-contract.json */,
+				1E1000000000000000000015 /* dsh-0.2.1-rc.5-goal-contract.json */,
+				1E1000000000000000000017 /* dsh-0.2.1-rc.5-schedule-contract.json */,
+				1E1000000000000000000019 /* dsh-0.2.1-rc.5-search-contract.json */,
+				1E100000000000000000001B /* dsh-0.2.1-rc.5-terminal-contract.json */,
+				1E100000000000000000001D /* dsh-0.2.1-rc.5-workspace-contract.json */,
+				1E100000000000000000001F /* dsh-0.2.2-rc.1-session-contract.json */,
+				1E1000000000000000000021 /* opencode-2.2.6-contract.json */,
+				1E1000000000000000000023 /* opencode-2.2.6-native-services-contract.json */,
+				1E1000000000000000000025 /* task-event-contract.json */,
+			);
+			name = Contracts;
+			sourceTree = "<group>";
+		};
+		1E1000000000000000000028 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				1E100000000000000000000D /* Project.xcconfig */,
+				1E100000000000000000000E /* App.xcconfig */,
+				1E100000000000000000000F /* App.plist */,
+				1E1000000000000000000010 /* Activity.plist */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		1E1000000000000000000029 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				1E1000000000000000000001 /* Lagoon.app */,
+				1E1000000000000000000002 /* LagoonCore.app */,
+				1E1000000000000000000003 /* LagoonActivity.appex */,
+				1E1000000000000000000004 /* LagoonTests.xctest */,
+				1E1000000000000000000005 /* LagoonUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		1E100000000000000000002A /* root */ = {
+			isa = PBXGroup;
+			children = (
+				1E1000000000000000000006 /* Lagoon */,
+				1E1000000000000000000007 /* Resources */,
+				1E1000000000000000000008 /* ActivityShared */,
+				1E1000000000000000000009 /* LagoonActivity */,
+				1E100000000000000000000A /* ActivityResources */,
+				1E100000000000000000000B /* LagoonTests */,
+				1E100000000000000000000C /* LagoonUITests */,
+				1E1000000000000000000028 /* Config */,
+				1E1000000000000000000027 /* Contracts */,
+				1E1000000000000000000029 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		1E1000000000000000000043 /* Lagoon */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1E1000000000000000000042 /* Build configuration list for Lagoon */;
+			buildPhases = (
+				1E1000000000000000000037 /* Sources */,
+				1E1000000000000000000038 /* Frameworks */,
+				1E1000000000000000000039 /* Resources */,
+				1E100000000000000000003F /* Embed App Extensions */,
+			);
+			buildRules = ();
+			dependencies = (
+				1E100000000000000000003D /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				1E1000000000000000000006 /* Lagoon */,
+				1E1000000000000000000007 /* Resources */,
+				1E1000000000000000000008 /* ActivityShared */,
+			);
+			name = Lagoon;
+			packageProductDependencies = (
+				1E100000000000000000002F /* NIOCore */,
+				1E1000000000000000000031 /* NIOEmbedded */,
+				1E1000000000000000000033 /* NIOHTTP1 */,
+				1E1000000000000000000035 /* NIOWebSocket */,
+			);
+			productName = Lagoon;
+			productReference = 1E1000000000000000000001 /* Lagoon.app */;
+			productType = "com.apple.product-type.application";
+		};
+		1E1000000000000000000052 /* LagoonCore */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1E1000000000000000000051 /* Build configuration list for LagoonCore */;
+			buildPhases = (
+				1E100000000000000000004C /* Sources */,
+				1E100000000000000000004D /* Frameworks */,
+				1E100000000000000000004E /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (
+				1E1000000000000000000006 /* Lagoon */,
+				1E1000000000000000000007 /* Resources */,
+			);
+			name = LagoonCore;
+			packageProductDependencies = (
+				1E1000000000000000000044 /* NIOCore */,
+				1E1000000000000000000046 /* NIOEmbedded */,
+				1E1000000000000000000048 /* NIOHTTP1 */,
+				1E100000000000000000004A /* NIOWebSocket */,
+			);
+			productName = LagoonCore;
+			productReference = 1E1000000000000000000002 /* LagoonCore.app */;
+			productType = "com.apple.product-type.application";
+		};
+		1E100000000000000000003B /* LagoonActivity */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1E1000000000000000000058 /* Build configuration list for LagoonActivity */;
+			buildPhases = (
+				1E1000000000000000000053 /* Sources */,
+				1E1000000000000000000054 /* Frameworks */,
+				1E1000000000000000000055 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (
+				1E1000000000000000000009 /* LagoonActivity */,
+				1E1000000000000000000008 /* ActivityShared */,
+				1E100000000000000000000A /* ActivityResources */,
+			);
+			name = LagoonActivity;
+			packageProductDependencies = ();
+			productName = LagoonActivity;
+			productReference = 1E1000000000000000000003 /* LagoonActivity.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		1E1000000000000000000061 /* LagoonTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1E1000000000000000000060 /* Build configuration list for LagoonTests */;
+			buildPhases = (
+				1E1000000000000000000059 /* Sources */,
+				1E100000000000000000005A /* Frameworks */,
+				1E100000000000000000005B /* Resources */,
+			);
+			buildRules = ();
+			dependencies = (
+				1E100000000000000000005D /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				1E100000000000000000000B /* LagoonTests */,
+			);
+			name = LagoonTests;
+			packageProductDependencies = ();
+			productName = LagoonTests;
+			productReference = 1E1000000000000000000004 /* LagoonTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		1E100000000000000000006A /* LagoonUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1E1000000000000000000069 /* Build configuration list for LagoonUITests */;
+			buildPhases = (
+				1E1000000000000000000062 /* Sources */,
+				1E1000000000000000000063 /* Frameworks */,
+				1E1000000000000000000064 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = (
+				1E1000000000000000000066 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				1E100000000000000000000C /* LagoonUITests */,
+			);
+			name = LagoonUITests;
+			packageProductDependencies = ();
+			productName = LagoonUITests;
+			productReference = 1E1000000000000000000005 /* LagoonUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		1E100000000000000000003A /* Project object */ = {
+			isa = PBXProject;
+			attributes = { BuildIndependentTargetsInParallel = 1; LastUpgradeCheck = 2700; };
+			buildConfigurationList = 1E100000000000000000002E /* Build configuration list for Project */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base, "zh-Hans", );
+			mainGroup = 1E100000000000000000002A /* root */;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				1E100000000000000000002B /* swift-nio */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 1E1000000000000000000029 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				1E1000000000000000000043 /* Lagoon */,
+				1E1000000000000000000052 /* LagoonCore */,
+				1E100000000000000000003B /* LagoonActivity */,
+				1E1000000000000000000061 /* LagoonTests */,
+				1E100000000000000000006A /* LagoonUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		1E1000000000000000000039 /* Resources */ = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		1E100000000000000000004E /* Resources */ = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		1E1000000000000000000055 /* Resources */ = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		1E100000000000000000005B /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1E1000000000000000000012 /* dsh-0.2.1-rc.5-contract.json in Resources */,
+				1E1000000000000000000014 /* dsh-0.2.1-rc.5-fork-contract.json in Resources */,
+				1E1000000000000000000016 /* dsh-0.2.1-rc.5-goal-contract.json in Resources */,
+				1E1000000000000000000018 /* dsh-0.2.1-rc.5-schedule-contract.json in Resources */,
+				1E100000000000000000001A /* dsh-0.2.1-rc.5-search-contract.json in Resources */,
+				1E100000000000000000001C /* dsh-0.2.1-rc.5-terminal-contract.json in Resources */,
+				1E100000000000000000001E /* dsh-0.2.1-rc.5-workspace-contract.json in Resources */,
+				1E1000000000000000000020 /* dsh-0.2.2-rc.1-session-contract.json in Resources */,
+				1E1000000000000000000022 /* opencode-2.2.6-contract.json in Resources */,
+				1E1000000000000000000024 /* opencode-2.2.6-native-services-contract.json in Resources */,
+				1E1000000000000000000026 /* task-event-contract.json in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1E1000000000000000000064 /* Resources */ = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		1E1000000000000000000037 /* Sources */ = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		1E100000000000000000004C /* Sources */ = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		1E1000000000000000000053 /* Sources */ = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		1E1000000000000000000059 /* Sources */ = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		1E1000000000000000000062 /* Sources */ = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		1E100000000000000000003D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 1E100000000000000000003B /* LagoonActivity */;
+			targetProxy = 1E100000000000000000003C /* PBXContainerItemProxy */;
+		};
+		1E100000000000000000005D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 1E1000000000000000000043 /* Lagoon */;
+			targetProxy = 1E100000000000000000005C /* PBXContainerItemProxy */;
+		};
+		1E1000000000000000000066 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 1E1000000000000000000043 /* Lagoon */;
+			targetProxy = 1E1000000000000000000065 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		1E100000000000000000002C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1E100000000000000000000D /* Project.xcconfig */;
+			buildSettings = {
+				ENABLE_TESTABILITY = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				ONLY_ACTIVE_ARCH = YES;
+			};
+			name = Debug;
+		};
+		1E100000000000000000002D /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1E100000000000000000000D /* Project.xcconfig */;
+			buildSettings = {
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		1E1000000000000000000040 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1E100000000000000000000E /* App.xcconfig */;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) LAGOON_LIVE";
+				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
+			};
+			name = Debug;
+		};
+		1E1000000000000000000041 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1E100000000000000000000E /* App.xcconfig */;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) LAGOON_LIVE";
+				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
+			};
+			name = Release;
+		};
+		1E100000000000000000004F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1E100000000000000000000E /* App.xcconfig */;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		1E1000000000000000000050 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 1E100000000000000000000E /* App.xcconfig */;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		1E1000000000000000000056 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(LAGOON_BUNDLE).activity";
+				INFOPLIST_FILE = Config/Activity.plist;
+				SKIP_INSTALL = YES;
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+			};
+			name = Debug;
+		};
+		1E1000000000000000000057 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(LAGOON_BUNDLE).activity";
+				INFOPLIST_FILE = Config/Activity.plist;
+				SKIP_INSTALL = YES;
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+			};
+			name = Release;
+		};
+		1E100000000000000000005E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(LAGOON_BUNDLE).tests";
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LIBRARY_SEARCH_PATHS = ("$(inherited)", "$(LAGOON_SSH_ROOT)/$(PLATFORM_NAME)/lib", );
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Lagoon.app/Lagoon";
+				SWIFT_INCLUDE_PATHS = ("$(inherited)", "$(LAGOON_SSH_ROOT)/$(PLATFORM_NAME)/include", );
+			};
+			name = Debug;
+		};
+		1E100000000000000000005F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(LAGOON_BUNDLE).tests";
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LIBRARY_SEARCH_PATHS = ("$(inherited)", "$(LAGOON_SSH_ROOT)/$(PLATFORM_NAME)/lib", );
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Lagoon.app/Lagoon";
+				SWIFT_INCLUDE_PATHS = ("$(inherited)", "$(LAGOON_SSH_ROOT)/$(PLATFORM_NAME)/include", );
+			};
+			name = Release;
+		};
+		1E1000000000000000000067 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(LAGOON_BUNDLE).uitests";
+				TEST_TARGET_NAME = Lagoon;
+			};
+			name = Debug;
+		};
+		1E1000000000000000000068 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(LAGOON_BUNDLE).uitests";
+				TEST_TARGET_NAME = Lagoon;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1E100000000000000000002E /* Build configuration list for Project */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1E100000000000000000002C /* Debug */,
+				1E100000000000000000002D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1E1000000000000000000042 /* Build configuration list for Lagoon */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1E1000000000000000000040 /* Debug */,
+				1E1000000000000000000041 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1E1000000000000000000051 /* Build configuration list for LagoonCore */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1E100000000000000000004F /* Debug */,
+				1E1000000000000000000050 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1E1000000000000000000058 /* Build configuration list for LagoonActivity */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1E1000000000000000000056 /* Debug */,
+				1E1000000000000000000057 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1E1000000000000000000060 /* Build configuration list for LagoonTests */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1E100000000000000000005E /* Debug */,
+				1E100000000000000000005F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1E1000000000000000000069 /* Build configuration list for LagoonUITests */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1E1000000000000000000067 /* Debug */,
+				1E1000000000000000000068 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		1E100000000000000000002B /* swift-nio */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-nio.git";
+			requirement = { kind = exactVersion; version = 2.106.1; };
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		1E100000000000000000002F /* NIOCore */ = { isa = XCSwiftPackageProductDependency; package = 1E100000000000000000002B /* swift-nio */; productName = NIOCore; };
+		1E1000000000000000000031 /* NIOEmbedded */ = { isa = XCSwiftPackageProductDependency; package = 1E100000000000000000002B /* swift-nio */; productName = NIOEmbedded; };
+		1E1000000000000000000033 /* NIOHTTP1 */ = { isa = XCSwiftPackageProductDependency; package = 1E100000000000000000002B /* swift-nio */; productName = NIOHTTP1; };
+		1E1000000000000000000035 /* NIOWebSocket */ = { isa = XCSwiftPackageProductDependency; package = 1E100000000000000000002B /* swift-nio */; productName = NIOWebSocket; };
+		1E1000000000000000000044 /* NIOCore */ = { isa = XCSwiftPackageProductDependency; package = 1E100000000000000000002B /* swift-nio */; productName = NIOCore; };
+		1E1000000000000000000046 /* NIOEmbedded */ = { isa = XCSwiftPackageProductDependency; package = 1E100000000000000000002B /* swift-nio */; productName = NIOEmbedded; };
+		1E1000000000000000000048 /* NIOHTTP1 */ = { isa = XCSwiftPackageProductDependency; package = 1E100000000000000000002B /* swift-nio */; productName = NIOHTTP1; };
+		1E100000000000000000004A /* NIOWebSocket */ = { isa = XCSwiftPackageProductDependency; package = 1E100000000000000000002B /* swift-nio */; productName = NIOWebSocket; };
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 1E100000000000000000003A /* Project object */;
+}
