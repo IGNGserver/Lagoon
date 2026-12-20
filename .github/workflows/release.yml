@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '已有的版本 tag；稳定版请选择 release，例如 v6.0.2'
+        description: '已有的版本 tag；稳定版请选择 release，例如 v6.0.3'
         required: true
         type: string
       release_type:
@@ -38,8 +38,7 @@ jobs:
     outputs:
       version: ${{ steps.asset.outputs.version }}
       apk_name: ${{ steps.asset.outputs.apk_name }}
-      ios_live_name: ${{ steps.asset.outputs.ios_live_name }}
-      ios_core_name: ${{ steps.asset.outputs.ios_core_name }}
+      ios_ipa_name: ${{ steps.asset.outputs.ios_ipa_name }}
     steps:
       - name: 检出版本
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -58,16 +57,14 @@ jobs:
             echo "版本号包含不适合作为文件名或 URL 的字符：$version" >&2
             exit 1
           fi
-          apk_name="Lagoon-${version}.apk"
-          ios_live_name="Lagoon-iOS-${version}-Live.ipa"
-          ios_core_name="Lagoon-iOS-${version}-Core.ipa"
+          apk_name="lagoon-android-v${version}.apk"
+          ios_ipa_name="lagoon-ios-v${version}.ipa"
           {
             echo "version=${version}"
             echo "apk_name=${apk_name}"
-            echo "ios_live_name=${ios_live_name}"
-            echo "ios_core_name=${ios_core_name}"
+            echo "ios_ipa_name=${ios_ipa_name}"
           } >> "$GITHUB_OUTPUT"
-          echo "发布产物：${apk_name}, ${ios_live_name}, ${ios_core_name}"
+          echo "发布产物：${apk_name}, ${ios_ipa_name}"
 
       - name: 校验版本、渠道、发布说明与顺序
         timeout-minutes: 2
@@ -218,7 +215,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/lagoon-release.jks" "$RUNNER_TEMP/opencode-release.jks"
 
   ios:
-    name: 构建 iOS 未签名 IPA
+    name: 构建 iOS 未签名 IPA（Live 扩展版）
     needs: preflight
     runs-on: xcode-27
     timeout-minutes: 45
@@ -282,16 +279,14 @@ jobs:
             ${{ runner.temp }}/Lagoon/iOS/ssh/iphonesimulator
           key: ${{ steps.ssh-cache.outputs.cache-primary-key }}
 
-      - name: Archive and inspect unsigned Live and Core IPAs
+      - name: Archive and inspect unsigned IPA (Live)
         run: bash scripts/ios/archive.sh "$RELEASE_TAG"
 
-      - name: 上传 iOS IPA 构建产物（不含 SHA256SUMS）
+      - name: 上传 iOS IPA 构建产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-ios-ipa
-          path: |
-            ${{ runner.temp }}/Lagoon/iOS/dist-ios/${{ needs.preflight.outputs.ios_live_name }}
-            ${{ runner.temp }}/Lagoon/iOS/dist-ios/${{ needs.preflight.outputs.ios_core_name }}
+          path: ${{ runner.temp }}/Lagoon/iOS/dist-ios/${{ needs.preflight.outputs.ios_ipa_name }}
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -326,17 +321,21 @@ jobs:
           name: release-ios-ipa
           path: release-assets
 
-      - name: 校验待发布安装包（排除校验和边车文件）
+      - name: 校验待发布安装包（仅 APK 与扩展版 IPA）
         shell: bash
         run: |
           set -euo pipefail
           ls -la release-assets
           apk_name="${{ needs.preflight.outputs.apk_name }}"
-          ios_live_name="${{ needs.preflight.outputs.ios_live_name }}"
-          ios_core_name="${{ needs.preflight.outputs.ios_core_name }}"
-          for f in "$apk_name" "$ios_live_name" "$ios_core_name"; do
+          ios_ipa_name="${{ needs.preflight.outputs.ios_ipa_name }}"
+          for f in "$apk_name" "$ios_ipa_name"; do
             test -f "release-assets/${f}" || { echo "缺少待发布安装包：${f}" >&2; exit 1; }
           done
+          count=$(find release-assets -type f | wc -l | tr -d ' ')
+          if [[ "$count" != "2" ]]; then
+            echo "待发布文件数量应为 2，实际为 ${count}" >&2
+            exit 1
+          fi
           if find release-assets -type f \( -iname '*.sha256' -o -iname 'SHA256SUMS*' \) | grep -q .; then
             echo "检测到不应该发布的校验和文件" >&2
             exit 1
@@ -348,8 +347,7 @@ jobs:
           set -euo pipefail
           notes="docs/releases/${RELEASE_TAG}.md"
           apk_name="${{ needs.preflight.outputs.apk_name }}"
-          ios_live_name="${{ needs.preflight.outputs.ios_live_name }}"
-          ios_core_name="${{ needs.preflight.outputs.ios_core_name }}"
+          ios_ipa_name="${{ needs.preflight.outputs.ios_ipa_name }}"
           base_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
           {
             echo "# Lagoon ${RELEASE_TAG}"
@@ -369,13 +367,12 @@ jobs:
             echo "## 下载"
             echo
             echo "- **Android 安装包** — [${apk_name}](${base_url}/${apk_name})"
-            echo "- **iOS 未签名安装包（Live）** — [${ios_live_name}](${base_url}/${ios_live_name})"
-            echo "- **iOS 未签名安装包（Core）** — [${ios_core_name}](${base_url}/${ios_core_name})"
+            echo "- **iOS 未签名安装包（含 Live Activity）** — [${ios_ipa_name}](${base_url}/${ios_ipa_name})"
             echo
             echo "## 自动验证"
             echo
             echo "- Android 单元测试、固定证书签名校验与 APK 构建已由 GitHub Actions 执行。"
-            echo "- iOS 未签名 Live / Core IPA 归档与包结构校验已由 GitHub Actions 执行（需自行签名侧载安装）。"
+            echo "- iOS 完整版（含 \`LagoonActivity.appex\`）未签名 IPA 归档与包结构校验已由 GitHub Actions 执行（需自行签名侧载安装）。"
           } > release-notes.md
 
       - name: 发布 GitHub Release
@@ -386,12 +383,10 @@ jobs:
         run: |
           set -euo pipefail
           apk_name="${{ needs.preflight.outputs.apk_name }}"
-          ios_live_name="${{ needs.preflight.outputs.ios_live_name }}"
-          ios_core_name="${{ needs.preflight.outputs.ios_core_name }}"
+          ios_ipa_name="${{ needs.preflight.outputs.ios_ipa_name }}"
           assets=(
             "release-assets/${apk_name}"
-            "release-assets/${ios_live_name}"
-            "release-assets/${ios_core_name}"
+            "release-assets/${ios_ipa_name}"
           )
           flags=()
           if [[ "$RELEASE_TYPE" == "pre-release" ]]; then
@@ -416,18 +411,23 @@ jobs:
           else
             gh release create "$RELEASE_TAG" "${assets[@]}" --title "Lagoon ${RELEASE_TAG}" --notes-file release-notes.md --verify-tag "${flags[@]}"
           fi
-          # 显式核对发布结果，确保 APK 与双 IPA 齐全且没有 .sha256 / SHA256SUMS 冗余文件。
+          # 显式核对发布结果，确保仅包含统一命名后的 APK 与扩展版 IPA 且无 .sha256 / SHA256SUMS 冗余文件。
           gh release view "$RELEASE_TAG" --json tagName,isPrerelease,isDraft,url,assets \
             --jq '"已发布 \(.tagName)（isPrerelease=\(.isPrerelease)，isDraft=\(.isDraft)）：\(.url)，产物：\([.assets[].name] | join(", "))"'
           asset_list=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
-          for required in "$apk_name" "$ios_live_name" "$ios_core_name"; do
+          for required in "$apk_name" "$ios_ipa_name"; do
             if ! grep -qx -- "$required" <<< "$asset_list"; then
               echo "Release 上缺少安装包：$required" >&2
               exit 1
             fi
           done
-          if grep -iE '\.sha256$|^SHA256SUMS' <<< "$asset_list"; then
-            echo "Release 上存在不应保留的校验和文件" >&2
+          asset_count=$(echo "$asset_list" | sed '/^$/d' | wc -l | tr -d ' ')
+          if [[ "$asset_count" != "2" ]]; then
+            echo "Release 上产物数量应为 2，实际为 ${asset_count}" >&2
+            exit 1
+          fi
+          if grep -iE '\.sha256$|^SHA256SUMS|-Core\.ipa$|-Live\.ipa$' <<< "$asset_list"; then
+            echo "Release 上存在不应保留的旧命名或冗余文件" >&2
             exit 1
           fi
 

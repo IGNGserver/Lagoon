@@ -22,7 +22,10 @@ SITE_SOURCE = (Path(__file__).resolve().parent.parent / "site").resolve()
 ROOT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else SITE_SOURCE
 BUILD_OUTPUT = ROOT != SITE_SOURCE
 ALLOWED_HOSTS = {"github.com", "schema.org", "lagoon.igng.net"}
-APK_RE = re.compile(r"^https://github\.com/IGNGserver/Lagoon/releases/download/v(\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?)/Lagoon-(\1)\.apk$")
+APK_RE = re.compile(
+    r"^https://github\.com/IGNGserver/Lagoon/releases/download/"
+    r"v(\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?)/(?:lagoon-android-v|Lagoon-)(\1)\.apk$"
+)
 PLACEHOLDER_RE = re.compile(r"__[A-Z][A-Z0-9_]*__")
 MAX_FILE = 400 * 1024
 MAX_TOTAL = 1536 * 1024

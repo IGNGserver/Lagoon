@@ -91,16 +91,14 @@ jobs:
       - name: Run connected iPhone and iPad simulator journeys
         run: bash scripts/ios/test.sh
 
-      - name: Archive and inspect unsigned Live and Core
+      - name: Archive and inspect unsigned IPA (Live)
         run: bash scripts/ios/archive.sh
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lagoon-ios-unsigned
           path: |
-            ${{ runner.temp }}/Lagoon/iOS/dist-ios/Lagoon-iOS-*-Live.ipa
-            ${{ runner.temp }}/Lagoon/iOS/dist-ios/Lagoon-iOS-*-Core.ipa
-            ${{ runner.temp }}/Lagoon/iOS/dist-ios/SHA256SUMS
+            ${{ runner.temp }}/Lagoon/iOS/dist-ios/lagoon-ios-v*.ipa
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

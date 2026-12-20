@@ -51,9 +51,12 @@ if (!preview) throw new Error(`No preview release found in ${REPO}`);
 
 const stableVersion = stable.tag_name.replace(/^v/, '');
 const previewVersion = preview.tag_name.replace(/^v/, '');
-const apkName = `Lagoon-${stableVersion}.apk`;
-const apk = stable.assets.find((asset) => asset.name === apkName);
-if (!apk) throw new Error(`Stable release ${stable.tag_name} has no ${apkName}`);
+const unifiedApkName = `lagoon-android-v${stableVersion}.apk`;
+const legacyApkName = `Lagoon-${stableVersion}.apk`;
+const apk = stable.assets.find((asset) => asset.name === unifiedApkName)
+  ?? stable.assets.find((asset) => asset.name === legacyApkName);
+if (!apk) throw new Error(`Stable release ${stable.tag_name} has neither ${unifiedApkName} nor ${legacyApkName}`);
+const apkName = apk.name;
 
 const sizeMb = apk.size / 1048576;
 
