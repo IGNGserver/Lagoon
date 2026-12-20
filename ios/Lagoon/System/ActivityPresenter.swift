@@ -19,7 +19,7 @@ final class ActivityPresenter {
         #endif
     }
     #if LAGOON_LIVE
-    private var owner: Activity<TaskAttributes>?
+    private var ownerID: String?
     private var observer: Task<Void, Never>?
     private var last: TaskAttributes.ContentState?
     private var updates: Task<Void, Never>?
@@ -43,8 +43,8 @@ final class ActivityPresenter {
         observer = Task {
             for await state in activity.activityStateUpdates {
                 if state == .dismissed || state == .ended {
-                    if owner?.id == activity.id {
-                        owner = nil
+                    if ownerID == activity.id {
+                        ownerID = nil
                         onEnd?(activity.attributes.reference)
                     }
                     return
@@ -63,11 +63,28 @@ final class ActivityPresenter {
         }
     }
 
+    // Activity handles are not Sendable. Reacquire the current handle on
+    // ActivityKit's executor and let a concurrent user dismissal win.
+    @concurrent private static func deliver(id: String, state: TaskAttributes.ContentState?,
+                                            staleDate: Date?, ending: Bool) async {
+        guard let activity = Activity<TaskAttributes>.activities.first(where: { $0.id == id }) else { return }
+        if let state {
+            let content = ActivityContent(state: state, staleDate: staleDate)
+            if ending {
+                await activity.end(content, dismissalPolicy: .after(Date().addingTimeInterval(900)))
+            } else {
+                await activity.update(content)
+            }
+        } else {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+    }
+
     private func publish(_ follow: FollowedRun?, run: RunRecord?, canStart: Bool) async {
         let active = Activity<TaskAttributes>.activities
         for item in active where item.attributes.reference != follow?.id {
-            if owner?.id == item.id { owner = nil; last = nil }
-            await item.end(nil, dismissalPolicy: .immediate)
+            if ownerID == item.id { ownerID = nil; last = nil }
+            await Self.deliver(id: item.id, state: nil, staleDate: nil, ending: true)
         }
         guard let follow, let run else { return }
         let observed = run.phase.terminal && !run.stale ? run.phase : run.display
@@ -78,24 +95,24 @@ final class ActivityPresenter {
         }
         let value = TaskAttributes.ContentState(phase: phase, since: follow.since, verified: run.verified)
         let ending = observed.terminal || observed == .idle || observed == .queued
-        let content = ActivityContent(state: value, staleDate: ending ? nil :
-            (run.stale ? Date() : run.verified.addingTimeInterval(90)))
+        let staleDate = ending ? nil : (run.stale ? Date() : run.verified.addingTimeInterval(90))
         defer { if ending { onEnd?(follow.id) } }
         if let item = active.first(where: { $0.attributes.reference == follow.id }) {
             if ending {
-                owner = nil
+                ownerID = nil
                 last = nil
-                await item.end(content, dismissalPolicy: .after(Date().addingTimeInterval(900)))
+                await Self.deliver(id: item.id, state: value, staleDate: nil, ending: true)
             } else {
-                if owner?.id != item.id { owner = item; observe(item) }
+                if ownerID != item.id { ownerID = item.id; observe(item) }
                 if last?.phase == phase, let date = last?.verified, value.verified.timeIntervalSince(date) < 20 { return }
                 last = value
-                await item.update(content)
+                await Self.deliver(id: item.id, state: value, staleDate: staleDate, ending: false)
             }
         } else if canStart, available, !ending, !run.stale {
             do {
+                let content = ActivityContent(state: value, staleDate: staleDate)
                 let item = try Activity.request(attributes: TaskAttributes(reference: follow.id), content: content, pushType: nil)
-                owner = item
+                ownerID = item.id
                 last = value
                 failed = false
                 observe(item)
