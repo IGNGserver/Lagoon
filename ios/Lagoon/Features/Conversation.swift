@@ -13,6 +13,7 @@ struct Conversation: View {
     @Environment(SessionStore.self) private var store
     @Environment(WindowModel.self) private var window
     @Environment(SystemCoordinator.self) private var system
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openWindow) private var openWindow
     @Environment(\.supportsMultipleWindows) private var multiple
@@ -147,13 +148,21 @@ struct Conversation: View {
                                 .frame(maxWidth: .infinity, minHeight: 32)
                         }.buttonStyle(.bordered).accessibilityIdentifier("review." + selection.request.id)
                     }
-                    if let link, let session = self.session, features.contains(.send) {
-                        Composer(key: key, link: link, session: session, inspector: $inspector, onStop: { stop = run?.id })
-                            .id(link.id)
-                    } else {
-                        Button("Device Details", systemImage: "desktopcomputer") {
-                            if let d = store.library.graph.devices.first(where: { $0.harnesses.contains { $0.id == key.harnessID } }) {
-                                window.show(.device(d.id), in: .devices)
+                    HStack(alignment: .bottom) {
+                        // The split view's session list already pins New Session.
+                        // Keep Changes in the detail column, outside toolbar overflow.
+                        if sizeClass == .regular && features.contains(.changes) {
+                            changesButton.labelStyle(.iconOnly).buttonStyle(.bordered)
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
+                        if let link, let session = self.session, features.contains(.send) {
+                            Composer(key: key, link: link, session: session, inspector: $inspector, onStop: { stop = run?.id })
+                                .id(link.id)
+                        } else {
+                            Button("Device Details", systemImage: "desktopcomputer") {
+                                if let d = store.library.graph.devices.first(where: { $0.harnesses.contains { $0.id == key.harnessID } }) {
+                                    window.show(.device(d.id), in: .devices)
+                                }
                             }
                         }
                     }
@@ -179,12 +188,14 @@ struct Conversation: View {
         }.foregroundStyle(.secondary)
     }
 
+    private var changesButton: some View {
+        Button("Changes", systemImage: "plus.forwardslash.minus") { inspector = .changes }
+            .accessibilityIdentifier("changes")
+    }
+
     @ToolbarContentBuilder private func actions(_ session: RemoteSession) -> some ToolbarContent {
-        if features.contains(.changes) {
-            ToolbarItem(placement: .composeAction) {
-                Button("Changes", systemImage: "plus.forwardslash.minus") { inspector = .changes }
-                    .accessibilityIdentifier("changes")
-            }
+        if sizeClass != .regular && features.contains(.changes) {
+            ToolbarItem(placement: .composeAction) { changesButton }
         }
         ToolbarItem(placement: .primaryAction) {
             Menu("Session Actions", systemImage: "ellipsis") {
