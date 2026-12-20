@@ -409,15 +409,16 @@ actor DSHClient: HarnessClient {
         try await settle(review, outcome: review.result(for: answer))
     }
 
-    func reviewPresentation(_ request: ReviewRequest, visible: Bool) async throws {
+    func reviewPresentation(_ request: ReviewRequest, visible: Bool) async throws -> Date? {
         let id = request.id
         guard let review = reviewsByID[id], review.request == request else { throw ClientFailure.stale }
-        guard review.eventID != nil, request.kind == .question else { return }
+        guard review.eventID != nil else { return request.deadline }
         if !visible {
             try await settle(review, outcome: ["kind": "next"])
-            return
+            return nil
         }
-        guard review.timed, let call = review.callID, claims[id] == nil else { return }
+        guard review.timed, let call = review.callID else { return request.deadline }
+        guard claims[id] == nil else { throw ClientFailure.stale }
         let stream = UUID().uuidString
         claims[id] = stream
         do {
@@ -433,6 +434,8 @@ actor DSHClient: HarnessClient {
                 do { try await Task.sleep(for: .milliseconds(ms)) } catch { return }
                 await self?.release(review, stream: stream, expired: true)
             }
+            // Only this view needs wall time. Decisions use the monotonic deadline above.
+            return Date().addingTimeInterval(Double(ms) / 1000)
         } catch {
             await release(review, stream: stream, expired: false)
             throw error

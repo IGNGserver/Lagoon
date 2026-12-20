@@ -102,7 +102,7 @@ extension SessionStore {
         schedule(key)
     }
 
-    func present(_ selection: ReviewSelection, scene: UUID) async throws {
+    func present(_ selection: ReviewSelection, scene: UUID) async throws -> Date? {
         let key = selection.key
         guard let link = connection(key.session), link.id == selection.generation, let client = link.client,
               reviews[key] == selection, activeReviewers[key] == nil || activeReviewers[key] == scene else {
@@ -110,8 +110,9 @@ extension SessionStore {
         }
         activeReviewers[key] = scene
         do {
-            try await client.reviewPresentation(selection.request, visible: true)
+            let deadline = try await client.reviewPresentation(selection.request, visible: true)
             guard current(link), reviews[key] == selection, activeReviewers[key] == scene else { throw ClientFailure.stale }
+            return deadline
         } catch {
             if activeReviewers[key] == scene { activeReviewers[key] = nil }
             throw error
@@ -123,7 +124,7 @@ extension SessionStore {
         guard activeReviewers[key] == scene, let link = connection(key.session),
               link.id == selection.generation, let client = link.client else { return }
         activeReviewers[key] = nil
-        Task { try? await client.reviewPresentation(selection.request, visible: false) }
+        Task { _ = try? await client.reviewPresentation(selection.request, visible: false) }
     }
 
     func reply(_ selection: ReviewSelection, answer: ReviewAnswer, scene: UUID) async throws {

@@ -7,6 +7,7 @@ struct ReviewView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var ready = false
+    @State private var deadline: Date?
     @State private var working = false
     @State private var permit: ReviewChoice?
     @State private var values: [String: Set<String>] = [:]
@@ -37,7 +38,10 @@ struct ReviewView: View {
                     if (request.title + request.detail + request.directory).unicodeScalars.contains(where: {
                         (0x202A...0x202E).contains($0.value) || (0x2066...0x2069).contains($0.value)
                     }) { Label("Contains bidirectional control characters", systemImage: "exclamationmark.triangle") }
-                    if let date = request.deadline { Text(date, style: .timer).monospacedDigit() }
+                    if let date = deadline ?? request.deadline {
+                        let start = min(Date(), date)
+                        Text(timerInterval: start...date, countsDown: true).monospacedDigit()
+                    }
                 }
                 if !request.scope.isEmpty {
                     Section("Saved rule scope") {
@@ -70,8 +74,17 @@ struct ReviewView: View {
         .toolbar { CancelButton() }
         .task(id: phase) {
             if phase == .active && valid {
-                do { try await store.present(selection, scene: window.id); ready = true }
-                catch { issue = SessionStore.message(error) }
+                do {
+                    deadline = try await store.present(selection, scene: window.id)
+                    ready = !Task.isCancelled
+                    if let deadline {
+                        try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+                        ready = false
+                        issue = SessionStore.message(ClientFailure.expired)
+                    }
+                } catch {
+                    if !Task.isCancelled { issue = SessionStore.message(error) }
+                }
             } else {
                 ready = false
                 store.dismiss(selection, scene: window.id)

@@ -117,8 +117,9 @@ final class DSHClientTests: XCTestCase, @unchecked Sendable {
         for try await event in events {
             if case .run(let run) = event { sawTurn = run.turnID == "turn:2" }
             if case .review(let question) = event, question.kind == .question {
-                try await client.reviewPresentation(question, visible: true)
-                try await client.reviewPresentation(question, visible: false)
+                let deadline = try await client.reviewPresentation(question, visible: true)
+                XCTAssertEqual(try XCTUnwrap(deadline).timeIntervalSinceNow, 60, accuracy: 2)
+                _ = try await client.reviewPresentation(question, visible: false)
                 break
             }
         }

@@ -251,7 +251,7 @@ protocol HarnessClient: Sendable {
     func history(_ session: RemoteSession, cursor: String?) async throws -> HistoryPage
     func inbox(_ session: RemoteSession) async throws -> [QueueItem]
     func reviews(_ session: RemoteSession) async throws -> [ReviewRequest]
-    func reviewPresentation(_ request: ReviewRequest, visible: Bool) async throws
+    func reviewPresentation(_ request: ReviewRequest, visible: Bool) async throws -> Date?
     func reply(_ request: ReviewRequest, answer: ReviewAnswer) async throws
     func create(directory: String, workspaceID: String?, title: String) async throws -> RemoteSession
     func options(_ session: RemoteSession) async throws -> ComposerOptions
@@ -269,5 +269,5 @@ extension HarnessClient {
         throw ClientFailure.unsupported
     }
     func inbox(_ session: RemoteSession) async throws -> [QueueItem] { throw ClientFailure.unsupported }
-    func reviewPresentation(_ request: ReviewRequest, visible: Bool) async throws {}
+    func reviewPresentation(_ request: ReviewRequest, visible: Bool) async throws -> Date? { request.deadline }
 }
