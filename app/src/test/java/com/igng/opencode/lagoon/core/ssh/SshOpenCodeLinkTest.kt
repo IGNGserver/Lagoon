@@ -22,6 +22,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
@@ -148,10 +149,7 @@ class SshOpenCodeLinkTest {
         assertTrue("PID mismatch must be reported as an SSH failure: $failure", failure is SshFailure)
         val sshFailure = failure as SshFailure
         assertEquals(SshFailureKind.OTHER, sshFailure.kind)
-        assertFalse(sshFailure.retryable)
-        assertEquals(SshLinkPhase.FAILED, fixture.link.status.value.phase)
-        assertSame(sshFailure, fixture.link.status.value.error)
-        assertEquals(0L, fixture.link.generationId)
+        assertPermanentFailure(fixture.link, sshFailure)
         assertTrue(fixture.factory.pinAccepted)
         assertRequest(server, "GET", "/api/info")
         assertEquals("A mismatched process must not receive authenticated project or schema requests",
@@ -240,8 +238,7 @@ class SshOpenCodeLinkTest {
       LinkFixture(server).use { fixture ->
         val failure = runCatching { fixture.link.awaitHarness(TIMEOUT_MILLIS) }.exceptionOrNull() as SshFailure
         assertEquals(SshFailureKind.LOGIN, failure.kind)
-        assertEquals(SshLinkPhase.FAILED, fixture.link.status.value.phase)
-        assertEquals(0L, fixture.link.generationId)
+        assertPermanentFailure(fixture.link, failure)
         assertRequest(server, "GET", "/api/info")
         assertRequest(server, "GET", "/api/project")
         assertEquals(2, server.requestCount)
@@ -362,6 +359,15 @@ class SshOpenCodeLinkTest {
         assertTimeoutOrFailure(fixture.link)
       }
     }
+  }
+
+  private suspend fun assertPermanentFailure(link: SshHostLink, failure: SshFailure) {
+    // A first attach wakes awaitHarness before the worker publishes its terminal status.
+    assertFalse(failure.retryable)
+    val status = withTimeout(TIMEOUT_MILLIS) { link.status.first { !it.isBusy } }
+    assertEquals(SshLinkPhase.FAILED, status.phase)
+    assertSame(failure, status.error)
+    assertEquals(0L, link.generationId)
   }
 
   private suspend fun assertTimeoutOrFailure(link: SshHostLink) {
