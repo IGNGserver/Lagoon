@@ -206,10 +206,12 @@ object AppReleases {
 
   private fun findAsset(assets: JSONArray?, version: String): JSONObject? {
     if (assets == null) return null
-    val expected = "Lagoon-$version.apk"
-    for (index in 0 until assets.length()) {
-      val asset = assets.optJSONObject(index) ?: continue
-      if (asset.optString("name").trim() == expected) return asset
+    val candidates = listOf("lagoon-android-v$version.apk", "Lagoon-$version.apk")
+    for (expected in candidates) {
+      for (index in 0 until assets.length()) {
+        val asset = assets.optJSONObject(index) ?: continue
+        if (asset.optString("name").trim() == expected) return asset
+      }
     }
     return null
   }

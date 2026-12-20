@@ -71,6 +71,16 @@ class AppUpdateTest {
     assertEquals(10_229_763L, release.assetSize)
   }
 
+  @Test fun prefersUnifiedLowercaseAndroidAssetName() {
+    val check = AppReleases.parse(releases(
+      release("v6.0.3", assetName = "lagoon-android-v6.0.3.apk")
+    ), currentVersion = "6.0.2", includePrerelease = false)
+
+    val release = (check as AppUpdateCheck.Available).release
+    assertEquals("6.0.3", release.version)
+    assertEquals("lagoon-android-v6.0.3.apk", release.assetName)
+  }
+
   @Test fun stableChannelIgnoresNewerPrereleases() {
     val check = AppReleases.parse(releases(
       release("v0.3.0-rc.4"),

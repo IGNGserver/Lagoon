@@ -198,8 +198,8 @@ class AppUpdater private constructor(private val context: Context) {
     val release = _state.value.release?.takeIf { AppReleases.isAllowed(it, currentVersionName(), selectedIncludePrerelease) } ?: return
     if (downloadJob?.isCompleted == false || checkJob?.isCompleted == false) return
     updateDir.mkdirs()
-    val part = File(updateDir, "Lagoon-${release.version}.apk.part")
-    val target = File(updateDir, "Lagoon-${release.version}.apk")
+    val part = File(updateDir, "lagoon-android-v${release.version}.apk.part")
+    val target = File(updateDir, "lagoon-android-v${release.version}.apk")
     part.delete()
     target.delete()
     _state.update {
