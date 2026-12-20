@@ -17,7 +17,7 @@ final class ConnectedTests: XCTestCase {
         guard values.host == "127.0.0.1", values.username == "lagoon", (1...65535).contains(values.port) else {
             return XCTFail("Expected a disposable loopback SSH endpoint")
         }
-        let timeout: TimeInterval = 30
+        let timeout: TimeInterval = 60
         let app = XCUIApplication()
         app.launch()
         defer { app.terminate() }

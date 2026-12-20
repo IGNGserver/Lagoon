@@ -28,6 +28,14 @@ class SimulatorTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             simulator.device_type({old: devices[old]}, "iPhone")
 
+    def test_build_before_boot_and_keep_the_same_test_bundles(self):
+        common = ["xcodebuild", "-derivedDataPath", "scratch", "-destination", "id=fixture"]
+        build, boot, test = simulator.test_commands(common, "fixture", "results.xcresult")
+        self.assertEqual(build[:len(common)], common)
+        self.assertEqual(build[-1], "build-for-testing")
+        self.assertEqual(boot, ["xcrun", "simctl", "bootstatus", "fixture", "-b"])
+        self.assertEqual(test, common + ["-resultBundlePath", "results.xcresult", "test-without-building"])
+
     def test_both_connected_tests_must_pass(self):
         tests = [{"nodeType": "Test Case", "result": "Passed", "nodeIdentifier": name}
                  for name in ("SSHLoopbackTests/testSSHOpenCode()", "ConnectedTests/testConnectedJourney()")]

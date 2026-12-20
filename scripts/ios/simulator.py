@@ -44,6 +44,16 @@ def check_results(nodes):
     print(f"{len(passed)} tests passed, including both connected tests", flush=True)
 
 
+def test_commands(common, device, result):
+    # Compile before booting a fresh device. A cold simulator and the Swift
+    # compiler competing for memory can exhaust the first SSH deadline.
+    return [
+        [*common, "-jobs", "2", "build-for-testing"],
+        ["xcrun", "simctl", "bootstatus", device, "-b"],
+        [*common, "-resultBundlePath", result, "test-without-building"],
+    ]
+
+
 def test_family(base, snapshot, devices, family):
     kind, runtime = device_type(devices, family)
     device = captured("xcrun", "simctl", "create", "Lagoon " + family, kind, runtime)
@@ -53,18 +63,17 @@ def test_family(base, snapshot, devices, family):
         command = [
             sys.executable, ROOT / "scripts/ios/loopback.py",
             "--unit", source / "LagoonTests/Loopback.json",
-            "--ui", source / "LagoonUITests/Loopback.json", "--",
+            "--ui", source / "LagoonUITests/Loopback.json",
+            "--simulator", device, result, "--",
             "xcodebuild", "-project", source / "Lagoon.xcodeproj",
             "-scheme", "Lagoon", "-configuration", "Debug",
             "-destination", "platform=iOS Simulator,id=" + device,
             "-derivedDataPath", snapshot / "DerivedData",
             "-clonedSourcePackagesDirPath", base / "SourcePackages",
             "-onlyUsePackageVersionsFromResolvedFile", "-parallel-testing-enabled", "NO",
-            "-resultBundlePath", result,
             "LAGOON_SSH_ROOT=" + os.environ.get("LAGOON_SSH_ROOT", str(base / "ssh")),
-            "test",
         ]
-        subprocess.run(command, check=True, timeout=1200)
+        subprocess.run(command, check=True, timeout=1380)
         results = captured("xcrun", "xcresulttool", "get", "test-results", "tests",
                            "--format", "json", "--path", result)
         check_results(json.loads(results)["testNodes"])

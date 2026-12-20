@@ -260,7 +260,16 @@ async def run(args):
                 await stack.enter_async_context(fixture.serve(config))
                 fixtures.append(fixture)
         cmd = args.command[1:] if args.command[:1] == ["--"] else args.command
-        result = await run_tests(cmd, fixtures)
+        commands = [cmd]
+        if args.simulator:
+            from simulator import test_commands
+            commands = test_commands(cmd, *args.simulator)
+        for command in commands:
+            if args.simulator:
+                print("Simulator step", command[-1] if command[0] == "xcodebuild" else "boot", flush=True)
+            result = await run_tests(command, fixtures)
+            if result:
+                break
         if result:
             for fixture in fixtures:
                 api = fixture.api
@@ -278,5 +287,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--unit", type=Path, required=True)
     parser.add_argument("--ui", type=Path)
+    parser.add_argument("--simulator", nargs=2, metavar=("DEVICE", "RESULT"))
     parser.add_argument("command", nargs=argparse.REMAINDER)
     raise SystemExit(asyncio.run(run(parser.parse_args())))
