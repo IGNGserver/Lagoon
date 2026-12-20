@@ -1,0 +1,8 @@
+PRODUCT_BUNDLE_IDENTIFIER = $(LAGOON_BUNDLE)
+PRODUCT_MODULE_NAME = Lagoon
+INFOPLIST_FILE = Config/App.plist
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks
+SWIFT_INCLUDE_PATHS = $(inherited) "$(LAGOON_SSH_ROOT)/$(PLATFORM_NAME)/include"
+LIBRARY_SEARCH_PATHS = $(inherited) "$(LAGOON_SSH_ROOT)/$(PLATFORM_NAME)/lib"
+OTHER_LDFLAGS = $(inherited) -lssh2 -lcrypto -lz

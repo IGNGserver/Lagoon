@@ -1,0 +1,14 @@
+"Answer needed" = "待回答";
+"Approval needed" = "待审批";
+"Failed" = "已失败";
+"Finished" = "已完成";
+"Idle" = "空闲";
+"Lagoon" = "Lagoon";
+"Last checked" = "上次检查";
+"Running a subagent" = "正在运行子智能体";
+"Stop requested" = "已请求停止";
+"Stopped" = "已停止";
+"Testing" = "正在测试";
+"Using a tool" = "正在使用工具";
+"Waiting for server" = "正在等待服务器";
+"Working" = "运行中";
