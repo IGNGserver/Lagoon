@@ -18,9 +18,11 @@ struct LagoonApp: App {
 final class LagoonDelegate: NSObject, UIApplicationDelegate {
     let system = SystemCoordinator()
     let connection = ConnectionController()
-    lazy var store: SessionStore = {
+    let store: SessionStore
+
+    override init() {
         let pool = connection.pool
-        let store = SessionStore(io: ProtectedLibrary(), surfaces: system, lease: { device, auth, challenge in
+        store = SessionStore(io: ProtectedLibrary(), surfaces: system, lease: { device, auth, challenge in
             guard let pin = device.pin, device.enabled else { throw ClientFailure.stale }
             return try await pool.lease(deviceID: device.id, host: device.address.host, port: device.address.port,
                                         username: device.address.username, hostKey: pin, credentialID: device.credentialID,
@@ -31,8 +33,8 @@ final class LagoonDelegate: NSObject, UIApplicationDelegate {
             }
             return try await AdditionalHarnesses.connect(harness, lease: lease)
         })
-        return store
-    }()
+        super.init()
+    }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         // The SwiftUI root can have a sheet or an inspector above it. Cover
