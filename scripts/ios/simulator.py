@@ -47,13 +47,15 @@ def test_family(base, snapshot, devices, family):
     kind, runtime = device_type(devices, family)
     device = captured("xcrun", "simctl", "create", "Lagoon " + family, kind, runtime)
     try:
+        # Start the fresh device while the first build is compiling.
+        subprocess.run(["xcrun", "simctl", "boot", device], check=True)
         source = snapshot / "ios"
         result = snapshot / (family + ".xcresult")
         command = [
             sys.executable, ROOT / "scripts/ios/loopback.py",
             "--unit", source / "LagoonTests/Loopback.json",
             "--ui", source / "LagoonUITests/Loopback.json", "--",
-            "xcodebuild", "-quiet", "-project", source / "Lagoon.xcodeproj",
+            "xcodebuild", "-project", source / "Lagoon.xcodeproj",
             "-scheme", "Lagoon", "-configuration", "Debug",
             "-destination", "platform=iOS Simulator,id=" + device,
             "-derivedDataPath", snapshot / "DerivedData",

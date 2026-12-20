@@ -122,7 +122,7 @@ def process_snapshot():
     elif sys.platform == 'darwin':
         env=dict(os.environ); env['LC_ALL']='C'
         try:
-            raw=subprocess.check_output(['/bin/ps','-axo','pid=,ppid=,ruid=,lstart='],stderr=subprocess.DEVNULL,timeout=4,env=env)
+            raw=subprocess.check_output(['/bin/ps','-ax','-o','pid=','-o','ppid=','-o','ruid=','-o','lstart='],stderr=subprocess.DEVNULL,timeout=4,env=env)
         except (OSError, subprocess.SubprocessError): raise Unsupported()
         require(len(raw)<=4*1024*1024)
         for line in raw.decode('ascii','strict').splitlines():
@@ -146,7 +146,7 @@ def minimal_snapshot(root):
         except OSError: raise Denied()
     env=dict(os.environ); env['LC_ALL']='C'
     try:
-        proc=subprocess.run(['/bin/ps','-p',str(root),'-o','ppid=,lstart='],stdout=subprocess.PIPE,
+        proc=subprocess.run(['/bin/ps','-p',str(root),'-o','ppid=','-o','lstart='],stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,timeout=4,env=env)
     except (OSError, subprocess.SubprocessError): raise Unsupported()
     fields=proc.stdout.decode('ascii','strict').strip().split(None,1)
@@ -207,7 +207,7 @@ def verify_darwin(pids, host, server_port, client_port):
     env=dict(os.environ); env['LC_ALL']='C'
     try:
         proc=subprocess.run([executable,'-nP','-a','-p',','.join(map(str,pids)), '-iTCP',
-            '-sTCP:ESTABLISHED','-F0pfnT'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4,env=env)
+            '-sTCP:ESTABLISHED','-Ts','-F0pfnT'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4,env=env)
     except (OSError, subprocess.SubprocessError): raise Unsupported()
     # lsof exits 1 if any requested process has disappeared or has no matching socket, even
     # when other PIDs have valid output. Accept that status only after parsing an exact

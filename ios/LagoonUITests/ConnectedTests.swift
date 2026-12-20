@@ -23,6 +23,7 @@ final class ConnectedTests: XCTestCase {
         defer { app.terminate() }
 
         func tap(_ identifier: String, file: StaticString = #filePath, line: UInt = #line) {
+            print("Lagoon check · \(identifier)")
             let button = app.buttons[identifier]
             XCTAssertTrue(button.waitForExistence(timeout: timeout), identifier, file: file, line: line)
             XCTAssertTrue(button.wait(for: \.isEnabled, toEqual: true, timeout: timeout), identifier, file: file, line: line)
@@ -42,19 +43,20 @@ final class ConnectedTests: XCTestCase {
         host.typeText(values.username + "@" + values.host + ":" + String(values.port))
         let password = app.secureTextFields["password"]
         XCTAssertTrue(password.waitForExistence(timeout: timeout))
+        if !password.isHittable { app.swipeUp() }
         password.tap()
         password.typeText(values.password)
         tap("saveDevice")
         tap("connectHarness")
 
-        let fingerprint = app.descendants(matching: .any)["trustFingerprint"]
+        let fingerprint = app.descendants(matching: .any).matching(identifier: "trustFingerprint").firstMatch
         guard fingerprint.waitForExistence(timeout: timeout),
               fingerprint.label == values.fingerprint || fingerprint.value as? String == values.fingerprint else {
             return XCTFail("Refusing an unexpected SSH fingerprint")
         }
         tap("confirmTrust")
         tap("session.ses_fixture")
-        let prompt = app.descendants(matching: .any)["prompt"]
+        let prompt = app.descendants(matching: .any).matching(identifier: "prompt").firstMatch
         XCTAssertTrue(prompt.waitForExistence(timeout: timeout))
         prompt.tap()
         prompt.typeText("Review fixture")

@@ -38,6 +38,7 @@ class Login(asyncssh.SSHServer):
 
     def connection_made(self, connection):
         self.fixture.connections.add(self)
+        self.fixture.mark("SSH connection")
 
     def connection_lost(self, exc):
         self.fixture.connections.discard(self)
@@ -48,6 +49,7 @@ class Login(asyncssh.SSHServer):
     def validate_password(self, username, password):
         if username != USER or not secrets.compare_digest(password.encode(), self.fixture.password.encode()):
             return False
+        self.fixture.mark("login")
         if self.fixture.api.finished:
             self.fixture.reopened = True
         return True
@@ -86,6 +88,12 @@ class Fixture:
         self.password = secrets.token_hex(12)
         self.connections = set()
         self.api = OpenCode(str(self.workspace))
+        self.steps = set()
+
+    def mark(self, step):
+        if step not in self.steps:
+            self.steps.add(step)
+            print("UI" if self.ui else "Unit", "fixture", step, flush=True)
 
     def allowed_helper(self, command):
         # No generic shell, real user's environment, arbitrary path or external target.
@@ -97,11 +105,13 @@ class Fixture:
         if not isinstance(params, dict):
             raise ValueError("Unexpected parameters")
         if script == DISCOVER and params.get("path") in ("", str(self.registration)):
+            self.mark("registration")
             return DISCOVER, encoded
         if script == PROOF and all(params.get(k) == v for k, v in {
             "kind": "opencode", "path": str(self.registration),
             "host": HOST, "pid": os.getpid(), "port": self.api.port,
         }.items()):
+            self.mark("listener check")
             return PROOF, encoded
         raise ValueError("Unexpected helper or route")
 
@@ -116,11 +126,19 @@ class Fixture:
         except (ValueError, TypeError):
             process.exit(127)
             return
+        # Record only a line number for failed fixture checks. Never log helper
+        # arguments, exception text, the registration file, or SSH streams.
+        if script == PROOF:
+            script = PROOF.replace(
+                "except Denied:\n    if not announced:",
+                "except Denied:\n    import traceback\n"
+                "    print(traceback.extract_tb(sys.exc_info()[2])[0].lineno, file=sys.stderr)\n"
+                "    if not announced:")
         child = await asyncio.create_subprocess_exec(
             sys.executable, "-I", "-u", "-c", script, encoded,
             cwd=self.home, env={"HOME": str(self.home), "PATH": os.defpath, "LC_ALL": "C"},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
 
         async def input_data():
@@ -132,11 +150,21 @@ class Fixture:
                 child.stdin.close()
 
         pump = asyncio.create_task(input_data())
+        first = True
         try:
             while block := await child.stdout.read(16384):
+                if first and script != DISCOVER:
+                    for status in ("READY", "UNVERIFIED", "UNSUPPORTED", "UNAVAILABLE"):
+                        if block.startswith(f"LAGOON_SOCKET_{status}_V1".encode()):
+                            self.mark("socket " + status)
+                first = False
                 process.stdout.write(block)
                 await process.stdout.drain()
-            process.exit(await child.wait())
+            result = await child.wait()
+            line = (await child.stderr.read(12)).strip()
+            if line.isdigit():
+                self.mark("listener declined at proof line " + line.decode())
+            process.exit(result)
         finally:
             pump.cancel()
             await asyncio.gather(pump, return_exceptions=True)
@@ -198,6 +226,12 @@ async def run_tests(cmd, fixtures):
             async for line in child.stdout:
                 for secret in sensitive:
                     line = line.replace(secret, b"<redacted>")
+                # Keep test assertions and milestones, suppress compiler invocations and input events.
+                if "xcodebuild" in cmd and not any(marker in line for marker in (
+                        b"error:", b"warning:", b"Test Case", b"Testing failed", b"TEST FAILED",
+                        b"Failing tests", b"Executed ", b"Test Suite", b"Test case", b"Test session",
+                        b"Restarting after", b"fatal error", b"TEST SUCCEEDED", b"Lagoon check")):
+                    continue
                 sys.stdout.buffer.write(line)
                 sys.stdout.buffer.flush()
             return await child.wait()
@@ -227,7 +261,14 @@ async def run(args):
                 fixtures.append(fixture)
         cmd = args.command[1:] if args.command[:1] == ["--"] else args.command
         result = await run_tests(cmd, fixtures)
-        if result == 0:
+        if result:
+            for fixture in fixtures:
+                api = fixture.api
+                print("UI" if fixture.ui else "Unit",
+                      f"fixture reads={api.reads} violations={api.violations} prompts={api.prompts} "
+                      f"decisions={api.decisions} streamed={api.sent} diff={api.saw_diff} "
+                      f"history={api.reconciled} reopened={fixture.reopened}", flush=True)
+        else:
             for fixture in fixtures:
                 await fixture.verify()
         return result

@@ -166,7 +166,7 @@ final class SessionStore {
         io.lock()
     }
 
-    static func message(_ error: Error) -> String {
+    nonisolated static func message(_ error: Error) -> String {
         if let ssh = error as? SSHTransportError { return ssh.errorDescription ?? "Connection failed." }
         if let adapter = error as? AdapterError { return adapter.errorDescription ?? "Connection failed." }
         switch error as? ClientFailure {

@@ -31,6 +31,7 @@ final class SSHLoopbackTests: XCTestCase, @unchecked Sendable {
         let settings = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
         guard settings.host == "127.0.0.1" else { return XCTFail("The SSH fixture must be isolated on loopback") }
         let pool = SSHTransportPool()
+        var step = "inspect"
         do {
             let inspected = try await pool.inspect(host: settings.host, port: settings.port)
             XCTAssertEqual(inspected, settings.pin)
@@ -43,17 +44,20 @@ final class SSHLoopbackTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual(actual, settings.pin)
             }
 
+            step = "lease"
             async let first = settings.lease(pool)
             async let second = settings.lease(pool)
             let (control, monitor) = try await (first, second)
             let controlSession = try XCTUnwrap(control as? SSHDeviceLease)
             let monitorSession = try XCTUnwrap(monitor as? SSHDeviceLease)
             XCTAssertTrue(controlSession.connection === monitorSession.connection)
+            step = "exec"
             let hello = try await control.exec("printf 'hello'")
             XCTAssertEqual(hello, Data("hello".utf8))
 
             let root = URL(fileURLWithPath: settings.registrationPath)
                 .deletingLastPathComponent().appendingPathComponent("workspace").path
+            step = "SFTP"
             let listing = try await control.listFiles(root: root, path: "")
             XCTAssertEqual(listing.map(\.name), ["hello.txt"])
             let bytes = try await control.readFile(root: root, path: "hello.txt", limit: 5)
@@ -67,10 +71,12 @@ final class SSHLoopbackTests: XCTestCase, @unchecked Sendable {
                 XCTFail("The transfer limit must be enforced")
             } catch SSHTransportError.tooLarge {}
 
+            step = "discovery"
             let observation = try await control.discover()
             XCTAssertTrue(observation.openCodeRegistered)
             XCTAssertTrue(observation.openCodeListening)
 
+            step = "attach"
             let client = try await monitor.openCode(registrationPath: settings.registrationPath)
             let service = try XCTUnwrap(client as? SSHServiceClient)
             var stale = service.target
@@ -83,6 +89,7 @@ final class SSHLoopbackTests: XCTestCase, @unchecked Sendable {
 
             // The server is waiting for a request. Expire a suspended read on this lease and
             // prove that a sibling lease can still open channels on the physical connection.
+            step = "verified stream"
             let idle = try await service.target.verifiedStream(on: control)
             do {
                 _ = try await withSSHDeadline(.milliseconds(150)) { try await idle.read() }
@@ -95,9 +102,11 @@ final class SSHLoopbackTests: XCTestCase, @unchecked Sendable {
                 XCTFail("Retired leases must reject new work")
             } catch SSHTransportError.closed {}
 
+            step = "capabilities"
             let native = OpenCodeClient(client)
             let features = await native.capabilities()
             XCTAssertTrue(features.contains(.changes))
+            step = "events"
             let events = try await native.events()
             async let active = client.request("GET", "/api/session/active")
             async let listingTask = native.sessions(cursor: nil)
@@ -105,6 +114,7 @@ final class SSHLoopbackTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(response.status, 200)
             let session = try XCTUnwrap(catalog.sessions.first)
             XCTAssertEqual(session.id, "ses_fixture")
+            step = "send"
             _ = try await native.send(Prompt(id: "msg_transport", text: "Review fixture"), to: session)
             let (text, review) = try await withSSHDeadline(.seconds(12)) {
                 var text = ""
@@ -119,13 +129,16 @@ final class SSHLoopbackTests: XCTestCase, @unchecked Sendable {
             }
             XCTAssertEqual(text, "Preview ready")
             XCTAssertEqual(review.id, "per_fixture")
+            step = "changes"
             let diff = try await native.changes(session)
             XCTAssertEqual(diff.first?.path, "plan.swift")
+            step = "reply"
             try await native.reply(review, answer: .decision("once"))
             do {
                 try await native.reply(review, answer: .decision("once"))
                 XCTFail("A stale review must never be repeated")
             } catch ClientFailure.stale {}
+            step = "history"
             let final = try await native.history(session, cursor: nil)
             XCTAssertTrue(final.parts.contains { $0.text == "Fixture complete" })
             await native.close()
@@ -133,7 +146,7 @@ final class SSHLoopbackTests: XCTestCase, @unchecked Sendable {
             await pool.disconnectAll()
         } catch {
             await pool.disconnectAll()
-            throw error
+            XCTFail("Lagoon check failed at \(step) · \(SessionStore.message(error))")
         }
     }
 }
