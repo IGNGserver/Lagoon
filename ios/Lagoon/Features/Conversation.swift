@@ -297,7 +297,7 @@ private struct SettledReply: View {
                   !source.contains("!["), !source.contains("<") else { return }
             let result = await Task.detached(priority: .utility) { [source] in
                 var text = try? AttributedString(markdown: source, options: .init(
-                    interpretedSyntax: .inlineOnlyPreservingWhitespace, failurePolicy: .returnPartiallyParsed))
+                    interpretedSyntax: .inlineOnlyPreservingWhitespace))
                 text?.link = nil
                 return text
             }.value
