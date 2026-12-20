@@ -45,12 +45,7 @@ struct Conversation: View {
                     .navigationTitle(session.title)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar { actions(session) }
-                    .inspector(isPresented: Binding(get: { inspector != nil }, set: { if !$0 { inspector = nil } })) {
-                        if let inspector {
-                            InspectorView(key: key, session: session, page: inspector) { self.inspector = nil }
-                                .inspectorColumnWidth(min: 260, ideal: 360, max: 530)
-                        }
-                    }
+                    .modifier(ConversationInspector(key: key, session: session, page: $inspector))
                     .task(id: link?.id) {
                         store.draft(key, scene: window.id)
                         if link != nil { await refresh() }
@@ -269,6 +264,36 @@ struct Conversation: View {
                     window.show(.conversation(result), push: true)
                 }
             } catch { store.report(error) }
+        }
+    }
+}
+
+/// Let compact presentations receive the selected item directly. For a split
+/// view, derive visibility during body evaluation so the selected page and
+/// presentation change together even when the transcript itself stays still.
+private struct ConversationInspector: ViewModifier {
+    let key: SessionKey
+    let session: RemoteSession
+    @Binding var page: InspectorPage?
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    func body(content: Content) -> some View {
+        if sizeClass == .compact {
+            content.sheet(item: $page) { selected in
+                InspectorView(key: key, session: session, page: selected) { page = nil }
+            }
+        } else {
+            let selected = page
+            content.inspector(isPresented: Binding(
+                get: { selected != nil },
+                set: { if !$0 { page = nil } }
+            )) {
+                if let selected {
+                    InspectorView(key: key, session: session, page: selected) { page = nil }
+                        .id(selected)
+                        .inspectorColumnWidth(min: 260, ideal: 360, max: 530)
+                }
+            }
         }
     }
 }

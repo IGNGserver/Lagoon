@@ -18,6 +18,7 @@ class SimulatorTests(unittest.TestCase):
         devices = {
             old: [{"name": "iPhone 16", "isAvailable": True, "deviceTypeIdentifier": "old"}],
             current: [
+                {"name": "iPhone 17e", "isAvailable": True, "deviceTypeIdentifier": "compact"},
                 {"name": "iPhone 17", "isAvailable": True, "deviceTypeIdentifier": "phone"},
                 {"name": "iPad Pro 13-inch (M5)", "isAvailable": True, "deviceTypeIdentifier": "pad"},
             ],

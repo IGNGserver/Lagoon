@@ -22,7 +22,8 @@ def device_type(devices, family):
         choices = [d for d in entries if d["name"].startswith(family + " ")
                    and d["isAvailable"] and "Duo" not in d["name"]]
         if choices:
-            device = max(choices, key=lambda d: d["name"].startswith(preferred[family]))
+            device = max(choices, key=lambda d: (d["name"] == preferred[family],
+                                                 d["name"].startswith(preferred[family])))
             print(f"Using {runtime}, {device['name']}", flush=True)
             return device["deviceTypeIdentifier"], runtime
     raise RuntimeError(f"No iOS 27 {family} runtime available on this runner")
@@ -47,8 +48,6 @@ def test_family(base, snapshot, devices, family):
     kind, runtime = device_type(devices, family)
     device = captured("xcrun", "simctl", "create", "Lagoon " + family, kind, runtime)
     try:
-        # Start the fresh device while the first build is compiling.
-        subprocess.run(["xcrun", "simctl", "boot", device], check=True)
         source = snapshot / "ios"
         result = snapshot / (family + ".xcresult")
         command = [

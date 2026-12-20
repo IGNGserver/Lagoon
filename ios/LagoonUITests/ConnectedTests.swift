@@ -63,7 +63,9 @@ final class ConnectedTests: XCTestCase {
         tap("send")
         expect("Preview ready")
         tap("changes")
-        expect("plan.swift")
+        XCTAssertTrue(app.buttons["closeChanges"].waitForExistence(timeout: timeout), "Inspector presentation")
+        let patch = app.descendants(matching: .any).matching(identifier: "plan.swift").firstMatch
+        XCTAssertTrue(patch.waitForExistence(timeout: timeout), "Expected the fixture patch in Changes")
         tap("closeChanges")
         tap("review.per_fixture")
         tap("decision.once")
