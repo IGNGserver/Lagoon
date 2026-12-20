@@ -300,7 +300,7 @@ private struct ConversationInspector: ViewModifier {
                 set: { if !$0 { page = nil } }
             )) {
                 if let selected {
-                    InspectorView(key: key, session: session, page: selected) { page = nil }
+                    InspectorView(key: key, session: session, page: selected, inColumn: true) { page = nil }
                         .id(selected)
                         .inspectorColumnWidth(min: 260, ideal: 360, max: 530)
                 }

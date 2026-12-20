@@ -4,6 +4,7 @@ struct InspectorView: View {
     let key: SessionKey
     let session: RemoteSession
     @State var page: InspectorPage
+    var inColumn = false
     let close: () -> Void
     @Environment(SessionStore.self) private var store
     @Environment(WindowModel.self) private var window
@@ -24,7 +25,20 @@ struct InspectorView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                tabs.padding()
+                HStack {
+                    tabs
+                    if inColumn {
+                        // A split-view inspector can share the host toolbar.
+                        // Keep dismissal within the column even when it narrows.
+                        Button("Done", systemImage: "xmark", action: close)
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.circle)
+                            .controlSize(.large)
+                            .fixedSize()
+                            .accessibilityIdentifier("closeChanges")
+                    }
+                }.padding()
                 if loading { ProgressView("Loading").padding() }
                 else if let issue {
                     ContentUnavailableView {
@@ -41,8 +55,10 @@ struct InspectorView: View {
             .navigationTitle(page.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", action: close).accessibilityIdentifier("closeChanges")
+                if !inColumn {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done", action: close).accessibilityIdentifier("closeChanges")
+                    }
                 }
             }
             .task(id: revision) { await refresh() }
@@ -80,8 +96,13 @@ struct InspectorView: View {
             Text("Activity").tag(InspectorPage.activity)
         }
         if textSize.isAccessibilitySize { picker.pickerStyle(.menu) }
-        else if #available(iOS 27.0, *) { picker.pickerStyle(.tabs) }
-        else { picker.pickerStyle(.segmented) }
+        else {
+            ViewThatFits(in: .horizontal) {
+                if #available(iOS 27.0, *) { picker.pickerStyle(.tabs) }
+                else { picker.pickerStyle(.segmented) }
+                picker.pickerStyle(.menu)
+            }
+        }
     }
 
     private var changeList: some View {
