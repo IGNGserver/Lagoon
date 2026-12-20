@@ -12,7 +12,9 @@
 - **Codex (`codex app-server`)**：经 SSH stdio JSON-RPC 直连开发机上的 Codex，支持浏览和继续线程、发送任务、流式输出与审批（见 [`docs/CODEX.md`](docs/CODEX.md)）
 - **Antigravity (`agy acp`)**：经 SSH stdio JSON-RPC 直连已登录的 Antigravity，支持会话、模型、审批与只读文件浏览（见 [`docs/AGY.md`](docs/AGY.md)）
 
-Lagoon 目前只维护 Android 客户端。v3 曾提供自托管中枢与网页端，现已停止维护并从本仓库移除；相关说明见 [`docs/HUB_EOL.md`](docs/HUB_EOL.md)。
+**iPhone / iPad 预览版** 使用原生 SwiftUI，支持 iOS / iPadOS 17 及以上版本，使用 Xcode 27 构建。请参阅 [SSH 连接、无签名 IPA 与个人团队安装指南](docs/ios-client.md)。下列功能与 Gradle 构建说明针对 Android。
+
+v3 曾提供自托管中枢与网页端，现已停止维护并从本仓库移除；相关说明见 [`docs/HUB_EOL.md`](docs/HUB_EOL.md)。
 
 ## 功能
 

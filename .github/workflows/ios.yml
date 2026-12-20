@@ -1,0 +1,86 @@
+name: iOS
+
+on:
+  pull_request:
+    paths:
+      - 'ios/**'
+      - 'scripts/ios/**'
+      - 'scripts/release_preflight.py'
+      - 'scripts/publish-update-feed.py'
+      - 'shared/src/main/kotlin/**'
+      - 'app/src/test/resources/**'
+      - 'docs/task-event-contract.json'
+      - 'docs/DEVICE_MODEL.md'
+      - '.github/actionlint.yaml'
+      - '.github/workflows/ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    name: iPhone, iPad and unsigned IPAs
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Select the newest stable Xcode 27
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          installed = {}
+          for app in pathlib.Path("/Applications").glob("Xcode_27*.app"):
+              match = re.fullmatch(r"Xcode_(27(?:[.]\d+)*)[.]app", app.resolve().name)
+              if match:
+                  installed[tuple(map(int, match[1].split(".")))] = app
+          if installed:
+              with open(os.environ["GITHUB_ENV"], "a") as env:
+                  print(f"DEVELOPER_DIR={installed[max(installed)]}/Contents/Developer", file=env)
+          PY
+
+      - name: Check Xcode, SDKs and project
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+          xcodebuild -showsdks
+          xcrun simctl list runtimes
+          xcodebuild -version | grep -E '^Xcode 27([.]|$)'
+          xcrun --sdk iphoneos --show-sdk-version | grep -E '^27[.]'
+          xcrun --sdk iphonesimulator --show-sdk-version | grep -E '^27[.]'
+          python3 scripts/ios/verify.py
+          python3 -m unittest discover -s scripts/ios -p 'test_*.py'
+
+      - name: Prepare pinned SSH libraries
+        run: bash ios/TransportDependencies/prepare.sh "$RUNNER_TEMP/Lagoon/iOS/ssh"
+
+      - name: Run connected iPhone and iPad simulator journeys
+        run: bash scripts/ios/test.sh
+
+      - name: Archive and inspect unsigned Live and Core
+        run: bash scripts/ios/archive.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lagoon-ios-unsigned
+          path: |
+            ${{ runner.temp }}/Lagoon/iOS/dist-ios/Lagoon-iOS-*-Live.ipa
+            ${{ runner.temp }}/Lagoon/iOS/dist-ios/Lagoon-iOS-*-Core.ipa
+            ${{ runner.temp }}/Lagoon/iOS/dist-ios/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

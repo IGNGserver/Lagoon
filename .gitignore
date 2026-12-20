@@ -13,3 +13,18 @@ node_modules/
 .env.*
 !.env.example
 website/dist/
+
+# Xcode user settings, provisioning, build products and disposable simulator inputs
+ios/**/xcuserdata/
+ios/**/.build/
+ios/.swiftpm/
+scripts/ios/__pycache__/
+ios/DerivedData/
+ios/Config/Local.xcconfig
+ios/LagoonTests/Loopback.json
+ios/LagoonUITests/Loopback.json
+*.mobileprovision
+*.xcarchive/
+*.xcresult/
+*.ipa
+dist-ios/
