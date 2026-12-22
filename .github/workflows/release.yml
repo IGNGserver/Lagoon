@@ -214,9 +214,10 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/lagoon-release.jks" "$RUNNER_TEMP/opencode-release.jks"
 
-  ios:
-    name: 构建 iOS 未签名 IPA（Live 扩展版）
+  ios_official:
+    name: 构建 iOS 未签名 IPA（Live 扩展版, official）
     needs: preflight
+    if: ${{ vars.FORCE_SELF_HOSTED_IOS != 'true' }}
     runs-on: xcode-27
     timeout-minutes: 45
     env:
@@ -290,6 +291,82 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  ios_self_hosted:
+    name: 构建 iOS 未签名 IPA（self-hosted macos26-dev fallback）
+    needs: [preflight, ios_official]
+    if: ${{ always() && !cancelled() && needs.preflight.result == 'success' && (vars.FORCE_SELF_HOSTED_IOS == 'true' || (needs.ios_official.result != 'success' && needs.ios_official.result != 'skipped')) }}
+    runs-on: [self-hosted, macOS, X64, ios27-sdk]
+    timeout-minutes: 45
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      DEVELOPER_DIR: /Applications/Xcode-26.6-iOS27.app/Contents/Developer
+      TOOLCHAINS: org.swift.644202612011a
+    steps:
+      - name: 检出版本
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Check patched Xcode, iOS 27 SDK and project
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR" || { echo "Patched Xcode with iOS 27 SDK required"; exit 1; }
+          xcodebuild -version
+          echo "XCODE_BUILD=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_ENV"
+          sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iphoneos SDK: ${sdk_version}"
+          [[ "$sdk_version" == 27.* ]] || { echo "Expected iOS 27.x SDK, got ${sdk_version}"; exit 1; }
+          python3 scripts/ios/verify.py
+
+      - name: Restore pinned SSH libraries
+        id: ssh-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ${{ runner.temp }}/Lagoon/iOS/ssh/iphoneos
+          key: lagoon-ssh-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ hashFiles('ios/TransportDependencies/prepare.sh') }}
+
+      - name: Build pinned SSH libraries
+        if: steps.ssh-cache.outputs.cache-hit != 'true'
+        run: bash ios/TransportDependencies/prepare.sh "$RUNNER_TEMP/Lagoon/iOS/ssh"
+
+      - name: Archive unsigned IPA
+        run: bash scripts/ios/archive.sh "$RELEASE_TAG"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-ios-ipa
+          path: ${{ runner.temp }}/Lagoon/iOS/dist-ios/${{ needs.preflight.outputs.ios_ipa_name }}
+          overwrite: true
+          if-no-files-found: error
+
+  ios:
+    name: iOS 未签名 IPA gate
+    needs: [preflight, ios_official, ios_self_hosted]
+    if: always() && needs.preflight.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require official or self-hosted iOS job to succeed
+        env:
+          OFFICIAL: ${{ needs.ios_official.result }}
+          SELF_HOSTED: ${{ needs.ios_self_hosted.result }}
+        run: |
+          if [[ "$OFFICIAL" == "success" || "$SELF_HOSTED" == "success" ]]; then
+            echo "iOS release build passed (official=$OFFICIAL, self_hosted=$SELF_HOSTED)"
+            exit 0
+          fi
+          echo "iOS release build failed (official=$OFFICIAL, self_hosted=$SELF_HOSTED)" >&2
+          exit 1
 
   publish:
     name: 发布 GitHub Release
