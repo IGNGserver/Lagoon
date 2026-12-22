@@ -4,12 +4,19 @@ import UIKit
 @main
 struct LagoonApp: App {
     @UIApplicationDelegateAdaptor(LagoonDelegate.self) private var delegate
+    @Environment(\.scenePhase) private var scenePhase
     var body: some Scene {
         WindowGroup(for: SessionKey.self) { $key in
             RootView(initial: key)
                 .environment(delegate.store)
                 .environment(delegate.system)
                 .environment(delegate.connection)
+                .environment(delegate.updater)
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active {
+                Task { await delegate.updater.check(manual: false) }
+            }
         }
     }
 }
@@ -18,6 +25,7 @@ struct LagoonApp: App {
 final class LagoonDelegate: NSObject, UIApplicationDelegate {
     let system = SystemCoordinator()
     let connection = ConnectionController()
+    let updater = Updater()
     let store: SessionStore
 
     override init() {

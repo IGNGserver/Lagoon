@@ -97,6 +97,9 @@ struct SettingsView: View {
                 Button("Clear Cached History", role: .destructive) { confirm = true }
                 if store.storageProblem { Text("Some local data could not be saved. Preserve your drafts before closing.") }
             }
+            Section("Updates") {
+                UpdateCard()
+            }
             Section("Diagnostics") {
                 #if LAGOON_LIVE
                 LabeledContent("Variant", value: "Live")
