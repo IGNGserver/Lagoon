@@ -6,7 +6,7 @@ import SwiftUI
 @MainActor
 @Observable
 final class Updater {
-    static let repository = "IGNGserver/Lagoon"
+    nonisolated static let repository = "IGNGserver/Lagoon"
     private static let feedURL = URL(string: "https://raw.githubusercontent.com/\(repository)/updates/updates.json")!
     private static let cacheFilename = "lagoon-updates.json"
     private static let channelKey = "updates.channel"
