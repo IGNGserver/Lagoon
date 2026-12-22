@@ -44,9 +44,11 @@ build() (
   if [[ $platform != linux ]]; then
     export SDKROOT
     SDKROOT=$(xcrun --sdk "$platform" --show-sdk-path)
-    export CC CXX
+    export CC CXX CPP CXXCPP
     CC=$(xcrun --sdk "$platform" --find clang)
     CXX=$(xcrun --sdk "$platform" --find clang++)
+    CPP="$CC -E -target $target -isysroot $SDKROOT"
+    CXXCPP="$CXX -E -target $target -isysroot $SDKROOT"
     export CFLAGS="-O2 -target $target -isysroot $SDKROOT"
     export CXXFLAGS="$CFLAGS"
     export LDFLAGS="-target $target -isysroot $SDKROOT"
