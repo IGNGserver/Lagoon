@@ -367,6 +367,7 @@ jobs:
   publish:
     name: 发布 GitHub Release
     needs: [preflight, android, ios]
+    if: always() && needs.preflight.result == 'success' && needs.android.result == 'success' && needs.ios.result == 'success'
     permissions:
       contents: write
     runs-on: ubuntu-latest
