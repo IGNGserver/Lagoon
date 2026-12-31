@@ -1,5 +1,8 @@
 import SwiftUI
 import PhotosUI
+#if canImport(_PhotosUI_SwiftUI)
+import _PhotosUI_SwiftUI
+#endif
 import UniformTypeIdentifiers
 import ImageIO
 
