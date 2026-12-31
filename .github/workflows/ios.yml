@@ -93,7 +93,7 @@ jobs:
           key: lagoon-ssh-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ hashFiles('ios/TransportDependencies/prepare.sh') }}
 
       - name: Prepare pinned SSH libraries
-        if: runner.environment != 'self-hosted' && steps.ssh-cache.outputs.cache-hit != 'true'
+        if: steps.ssh-cache.outputs.cache-hit != 'true'
         run: bash ios/TransportDependencies/prepare.sh "$RUNNER_TEMP/Lagoon/iOS/ssh"
 
       - name: Cache only the built libraries and their headers
