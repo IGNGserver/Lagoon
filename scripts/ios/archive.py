@@ -39,6 +39,7 @@ def build_ipa(base, work, version, build):
         "LAGOON_SSH_ROOT=" + os.environ.get("LAGOON_SSH_ROOT", str(base / "ssh")),
         "MARKETING_VERSION=" + version.split("-")[0], "CURRENT_PROJECT_VERSION=" + build,
         "LAGOON_VERSION=" + version, "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
+        *(["SDKROOT=" + os.environ["IOS_SDKROOT"]] if os.environ.get("IOS_SDKROOT") else []),
         "archive",
     ], check=True)
     payload = work / "Live" / "Payload"

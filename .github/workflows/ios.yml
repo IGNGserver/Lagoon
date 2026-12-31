@@ -111,7 +111,7 @@ jobs:
 
       - name: Archive and inspect unsigned IPA (Live)
         env:
-          SDKROOT: ${{ runner.environment == 'self-hosted' && 'iphoneos27.0' || '' }}
+          IOS_SDKROOT: ${{ runner.environment == 'self-hosted' && 'iphoneos27.0' || '' }}
         run: bash scripts/ios/archive.sh
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
